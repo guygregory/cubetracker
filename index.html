@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f6f8fc">
+  <meta name="description" content="Scan a 3×3 cube and follow its turns in a live 3D replica. Camera frames stay on your device.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Cube Tracker</title>
+  <link rel="icon" href="src/logo.svg">
+  <link rel="stylesheet" href="src/style.css">
+  <script defer src="vendor/cube.js"></script>
+  <script type="module" src="src/app.mjs"></script>
+</head>
+<body>
+  <svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.3 9a2.8 2.8 0 1 1 4.3 2.4c-1 .6-1.6 1-1.6 2.1M12 17h.01"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2.3 8M3 4v6h6"/></symbol>
+    <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3v10l-6-3Z"/></symbol>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12L3 7m9 5 9-5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="mirror" viewBox="0 0 24 24"><path d="M12 2v3m0 5v4m0 5v3M8 5 2 17h6Zm8 0 6 12h-6Z"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 3.8 5.4V11c0 5.2 3.4 8.6 8.2 11 4.8-2.4 8.2-5.8 8.2-11V5.4ZM8.5 12l2.5 2.5 4.7-5"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  </svg>
+  <header><nav class="wrap">
+    <div class="brand"><img src="src/logo.svg" width="34" height="38" alt="">Cube Tracker</div>
+    <button id="how"><svg><use href="#help"/></svg>How to use</button>
+    <button id="restart"><svg><use href="#reset"/></svg>Reset scan</button>
+  </nav></header>
+  <main class="wrap">
+    <section class="intro" aria-live="polite">
+      <div><h1 id="title">Scan your cube</h1>
+        <p id="instruction">Start the camera and show each face of your 3×3 cube without twisting any layers.</p>
+      </div>
+      <div id="progress">
+        <div><strong id="count">0</strong> of 6 faces scanned</div>
+        <div class="meter" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+      </div>
+    </section>
+    <div class="panels">
+      <section class="panel">
+        <div class="toolbar">
+          <h2><svg><use href="#video"/></svg>Camera</h2>
+          <label class="picker"><select id="camera" aria-label="Camera source"><option value="">Default camera</option></select><svg><use href="#down"/></svg></label>
+        </div>
+        <div class="screen" id="screen">
+          <div id="preview">
+            <video playsinline muted autoplay></video>
+            <div id="guide"><i></i><i></i><i></i><i></i><div id="marks"></div></div>
+          </div>
+          <div id="overlay">
+            <p id="error" role="alert"></p>
+            <button id="start" class="primary"><svg><use href="#video"/></svg><span>Start camera</span></button>
+            <button id="previous" hidden>Return to previous camera</button>
+          </div>
+          <span id="hint" role="status" hidden></span>
+        </div>
+        <div class="foot">
+          <label class="mirror"><svg><use href="#mirror"/></svg>Mirror preview<input type="checkbox" id="flip" role="switch"></label>
+          <button id="stop" hidden>Stop camera</button>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="toolbar">
+          <h2><svg><use href="#cube"/></svg>3D replica</h2>
+          <div class="views" role="group" aria-label="Replica view">
+            <button id="front" aria-pressed="true">Front</button>
+            <button id="rear" aria-pressed="false">Rear</button>
+          </div>
+        </div>
+        <div class="screen replica">
+          <canvas width="960" height="960" aria-label="Example of a solved cube" role="img"></canvas>
+        </div>
+        <div class="foot"><span id="status">Preview</span><span id="caption">Waiting for first face</span></div>
+      </section>
+    </div>
+    <p class="privacy"><svg><use href="#shield"/></svg>Camera frames are processed on your device and never uploaded.</p>
+  </main>
+  <dialog id="manual" aria-labelledby="manual-title">
+    <form method="dialog">
+      <button aria-label="Close" class="close"><svg><use href="#close"/></svg></button>
+      <h2 id="manual-title">How to use Cube Tracker</h2>
+      <ol>
+        <li><b>Line up one face</b>Allow camera access. Fill the guide with one face in even light. Keep all nine squares visible and steady.</li>
+        <li><b>Scan the four sides</b>Turn the whole cube in the direction shown in the instructions. Keep the top fixed. Repeat until you return to the first face.</li>
+        <li><b>Show the top and bottom</b>Tilt the top toward the camera, then tilt the other way to show the bottom. Keep the layers still until live tracking begins.</li>
+        <li><b>Follow your turns</b>Turn one layer at a time, pausing between turns. Show another side to reveal a hidden turn. If asked, show the indicated center color.</li>
+      </ol>
+      <p>Front faces the camera. Rear shows the opposite side. Mirroring only flips the camera preview.</p>
+      <button class="primary">Got it</button>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="reset-title">
+    <form method="dialog">
+      <h2 id="reset-title">Reset scan?</h2>
+      <p>This clears all scanned faces and the current cube position. Your camera and view settings stay the same.</p>
+      <div class="actions"><button>Cancel</button><button value="reset" class="primary">Reset scan</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

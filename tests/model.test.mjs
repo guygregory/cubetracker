@@ -1,0 +1,118 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import Cube from '../vendor/cube.js'
+import {hsv, classify} from '../src/colors.mjs'
+
+globalThis.Cube = Cube
+const { Tracker, face, project, oriented, valid, pose, faces } = await import('../src/model.mjs')
+const { Session } = await import('../src/session.mjs')
+const scramble = "R U F' L D2 B R' U R2 B' L F"
+const initial = new Cube().move(scramble)
+const solved = new Cube().asString()
+const colors = {U:[246,245,242],R:[223,31,21],F:[18,85,214],D:[241,221,23],L:[247,117,11],B:[28,175,81]}
+const samples = grid => [...grid].map(c => hsv(colors[c]))
+const view = (cube,rotation) => face(oriented(cube.asString(),rotation),'F')
+
+test('rejects single twists, flips, parity swaps and invalid facelets',() => {
+  assert.ok(valid(initial.asString()))
+  const cube = new Cube()
+  cube.co[0] = 1
+  assert.ok(!valid(cube.asString()))
+  cube.co[0] = 0
+  cube.eo[5] = 1
+  assert.ok(!valid(cube.asString()))
+  cube.eo[5] = 0
+  ;[cube.cp[1],cube.cp[2]] = [cube.cp[2],cube.cp[1]]
+  assert.ok(!valid(cube.asString()))
+  assert.ok(!valid('F'+solved.slice(1)))
+  assert.ok(!valid('U'.repeat(54)))
+})
+
+test('front and rear projections agree with the model for rotated scrambled faces',() => {
+  for (const rotation of [...Object.values(pose),'x y','z','z2',"y' z'",'x2 z']) {
+    for (const rear of [true,false]) {
+      assert.equal(project([...initial.asString()],rotation,rear).join(''), oriented(initial.asString(),rotation,rear))
+    }
+  }
+})
+
+test('six unique faces reconstruct all 54 scrambled stickers and start automatically',() => {
+  const session = new Session()
+  for (const f of 'FFRBLFUD') session.observe(samples(face(initial.asString(),f)))
+  assert.equal(session.count,6)
+  assert.equal(session.live,true)
+  assert.equal(session.tracker.state,initial.asString())
+  assert.equal(session.tracker.rotation,'x')
+})
+
+test('a tilt alone then a hidden back turn on a solved cube',() => {
+  const tracker = new Tracker(solved)
+  assert.deepEqual(tracker.observe('U'.repeat(9)),{changed:false})
+  assert.deepEqual(tracker.observe('F'.repeat(9)),{changed:false})
+  const after = new Cube().move('B')
+  assert.deepEqual(tracker.observe(view(after,'')),{changed:false})
+  assert.equal(tracker.state,solved)
+  assert.deepEqual(tracker.observe(view(after,"x'")),{changed:true})
+  assert.equal(tracker.state,after.asString())
+})
+
+test('catch up after a short gap, including whole-cube rolls',() => {
+  const tracker = new Tracker(initial.asString())
+  const after = initial.clone().move('B R')
+  const result = tracker.observe(view(after,"x' z"))
+  assert.equal(result.changed,true)
+  assert.equal(tracker.state,after.asString())
+})
+
+test('slice rotation keeps a consistent fixed-center state',() => {
+  const tracker = new Tracker(initial.asString())
+  const after = initial.clone().move('M')
+  tracker.observe(view(after,''))
+  assert.equal(oriented(tracker.state,tracker.rotation),after.asString())
+})
+
+test('ambiguous changes need one more face and hold the last confirmed state',() => {
+  const tracker = new Tracker(solved)
+  const after = new Cube().move('R')
+  const {ask} = tracker.observe(view(after,''))
+  assert.ok(faces.includes(ask))
+  assert.equal(tracker.state,solved)
+  tracker.observe(view(after,pose[ask]))
+  assert.equal(tracker.state,after.asString())
+})
+
+test('uncertain colors are flagged, and a corrupt scan requests a review',() => {
+  const session = new Session()
+  for (const f of 'FRBLFUD') {
+    const grid = samples(face(initial.asString(),f))
+    if (f === 'R') grid[1] = hsv(colors.R)
+    session.observe(grid)
+  }
+  assert.ok(session.review.length)
+  assert.equal(session.live,false)
+  const readings = samples('URFDLBURF')
+  readings[2] = [286,1,222]
+  assert.deepEqual(classify(readings,session.refs).uncertain,[2])
+  for (const f of [...session.review]) session.observe(samples(face(initial.asString(),f)))
+  assert.equal(session.tracker.state,initial.asString())
+})
+
+test('mirroring changes the scan direction cue without changing the cube',() => {
+  const session = new Session()
+  session.observe(samples(face(initial.asString(),'F')))
+  assert.match(session.instruction(false),/left in the preview/)
+  assert.match(session.instruction(true),/right in the preview/)
+  assert.equal(session.count,1)
+})
+
+test('impossible observations trigger guided recovery while preserving the replica',() => {
+  const session = new Session()
+  for (const f of 'FRBLFUD') session.observe(samples(face(initial.asString(),f)))
+  const held = session.display(false)
+  assert.ok(session.observe(samples('FFFFFFFFF')).recover)
+  assert.deepEqual(session.display(false),held)
+  const fresh = initial.clone().move("D' B F2 R U").asString()
+  for (const f of 'FRBLUD') session.observe(samples(face(fresh,f)))
+  assert.ok(session.live)
+  assert.equal(session.tracker.state,fresh)
+})

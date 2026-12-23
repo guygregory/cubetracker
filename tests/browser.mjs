@@ -1,0 +1,172 @@
+import { chromium } from 'playwright-core'
+import { once } from 'node:events'
+import assert from 'node:assert/strict'
+import Cube from '../vendor/cube.js'
+import { serve } from './server.mjs'
+
+const server = process.env.SITE_URL ? null : serve()
+if (server) await once(server,'listening')
+const url = process.env.SITE_URL || 'http://127.0.0.1:'+server.address().port
+const browser = await chromium.launch({
+  executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
+  args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream']
+})
+const errors = []
+const requests = []
+const watch = page => {
+  page.on('pageerror',e => errors.push(String(e)))
+  page.on('console',m => { if (m.type() === 'error') errors.push(m.text()) })
+  page.on('request',r => requests.push(r))
+  page.setDefaultTimeout(8500)
+}
+
+const page = await browser.newPage({viewport:{width:1280,height:860}})
+watch(page)
+try {
+  // Exercise the browser's own camera path with Chromium's built-in test device.
+  await page.goto(url)
+  await page.click('#start')
+  await page.waitForFunction(() => document.getElementById('hint').textContent.includes('inside the guide'))
+  await page.click('#stop')
+  assert.ok(await page.evaluate(() => document.querySelector('video').srcObject === null))
+  console.log('PASS Chromium test camera, local worker startup and stop')
+
+  // Send deterministic frames through the real video, guide, vision and UI.
+  await page.addInitScript(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 960
+    canvas.height = 720
+    const ctx = canvas.getContext('2d')
+    const color = {U:'#f5f5f2',R:'#de1e14',F:'#1255d6',D:'#f1dd17',L:'#f7740b',B:'#1caf51'}
+    window.paint = (grid='',glare=false) => {
+      ctx.fillStyle = '#73787c'
+      ctx.fillRect(0,0,960,720)
+      if (!grid) return
+      ctx.save()
+      ctx.translate(480,360)
+      ctx.rotate(.048)
+      ctx.transform(.96,.02,.05,.98,3,4)
+      ctx.fillStyle = '#12141c'
+      ctx.fillRect(-255,-255,510,510)
+      for (let i = 0; i < 9; i++) {
+        const x = i%3*170-246, y = Math.floor(i/3)*170-246
+        ctx.fillStyle = color[grid[i]]
+        ctx.beginPath()
+        ctx.roundRect(x,y,152,152,10)
+        ctx.fill()
+        if (glare && i === 1) {
+          ctx.fillStyle = 'white'
+          ctx.fillRect(x+75,y+26,44,90)
+        }
+      }
+      ctx.restore()
+    }
+    window.paint()
+    let deny = true
+    const devices = ['One','Two','Broken'].map(label => ({kind:'videoinput',label,deviceId:label}))
+    navigator.mediaDevices.enumerateDevices = async () => devices
+    navigator.mediaDevices.getUserMedia = async ({video}) => {
+      if (deny) {
+        deny = false
+        throw new DOMException('Denied','NotAllowedError')
+      }
+      const id = video.deviceId.exact
+      if (id === 'Broken') throw new DOMException('Unavailable','NotReadableError')
+      const stream = canvas.captureStream(15)
+      const interval = setInterval(() => ctx.fillRect(0,0,1,1),80)
+      stream.oninactive = () => clearInterval(interval)
+      stream.getVideoTracks()[0].getSettings = () => ({deviceId:id})
+      window.device = id
+      return stream
+    }
+  })
+  await page.reload()
+  await page.click('#start')
+  await page.waitForSelector('#overlay.failed')
+  assert.match(await page.innerText('#error'),/blocked/)
+  await page.click('#start')
+  await page.waitForSelector('#screen.active')
+  const cube = new Cube().move("R U F' L D2 B R' U R2 B' L F")
+  const grid = f => cube.asString().match(/.{9}/g)['URFDLB'.indexOf(f)]
+  const show = (f,glare=false) => page.evaluate(([s,g]) => window.paint(s,g),[grid(f),glare])
+  const wait = (selector,part) => page.waitForFunction(([sel,text]) => document.querySelector(sel).textContent.includes(text),[selector,part])
+  const checkFace = async f => {
+    const names = {U:'white',R:'red',F:'blue',D:'yellow',L:'orange',B:'green'}
+    const expected = [...grid(f)].map(c => names[c]).join(', ')
+    await page.waitForFunction(s => document.querySelector('canvas').getAttribute('aria-label').endsWith(s),expected)
+  }
+  await show('F',true)
+  await page.waitForSelector('#marks span:nth-child(2).bad')
+  assert.equal(await page.innerText('#count'),'0')
+  await show('F')
+  await wait('#count','1')
+  await page.selectOption('#camera','Two')
+  await page.waitForFunction(() => window.device === 'Two')
+  await wait('#hint','Already scanned')
+  assert.equal(await page.innerText('#count'),'1')
+  console.log('PASS retry, glare, camera switch and duplicate face')
+  for (const [i,f] of [...'RBL'].entries()) {
+    await show(f)
+    await wait('#count',String(i+2))
+  }
+  await show('F')
+  await wait('#instruction','Tilt the top')
+  await show('U')
+  await wait('#count','5')
+  await show('D')
+  await wait('h1','Live tracking')
+  await checkFace('D')
+  await page.selectOption('#camera','Broken')
+  await page.click('#previous')
+  await page.waitForSelector('#screen.active')
+  assert.equal(await page.evaluate(() => window.device),'Two')
+  await page.selectOption('#camera','One')
+  await page.waitForFunction(() => window.device === 'One')
+  await page.waitForSelector('#screen.active')
+  await wait('h1','Live tracking')
+  await checkFace('D')
+  for (const f of 'FRBLUD') {
+    await show(f)
+    await checkFace(f)
+  }
+  console.log('PASS six-face auto-start, 54 stickers and camera recovery')
+  await show('F')
+  await checkFace('F')
+  for (const rear of [false,true]) for (const mirrored of [false,true]) {
+    await page.click(rear ? '#rear' : '#front')
+    await page.locator('#flip').setChecked(mirrored)
+    assert.equal(await page.locator('#preview').evaluate(el => el.classList.contains('flipped')),mirrored)
+    cube.move('R')
+    await show('F')
+    await checkFace(rear ? 'B' : 'F')
+    cube.move("R'")
+    await show('F')
+    await checkFace(rear ? 'B' : 'F')
+  }
+  console.log('PASS identical turns in all four display combinations')
+  await page.click('#front')
+  cube.move('B')
+  await show('F')
+  await page.waitForTimeout(500)
+  await checkFace('F')
+  await show('U')
+  await checkFace('U')
+  await page.click('#restart')
+  await page.click('#confirm button[value=reset]')
+  await wait('#count','0')
+  assert.equal(await page.innerText('#count'),'0')
+  await page.click('#stop')
+  await page.setViewportSize({width:375,height:790})
+  await page.click('#how')
+  await page.click('#manual .primary')
+  assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
+  assert.deepEqual(errors,[])
+  assert.ok(requests.every(r => r.method() === 'GET' && new URL(r.url()).origin === new URL(url).origin))
+  console.log('PASS hidden turn, reset, mobile viewport and same-origin GETs only')
+} catch (error) {
+  console.error(errors,await page.innerText('body'))
+  throw error
+} finally {
+  await browser.close()
+  server?.close()
+}
