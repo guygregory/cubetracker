@@ -64,15 +64,22 @@ function measure(image) {
     })) return { missing:true }
 
     const uncertain = []
-    const samples = points.map(([x,y],i) => {
+    const samples = points.map((_,i) => {
       const channels = [[],[],[]]
-      for (let dy = -16; dy <= 16; dy += 2) for (let dx = -16; dx <= 16; dx += 2) {
-        const offset = (Math.round(y+dy)*size+Math.round(x+dx))*4
+      // Sample in tile coordinates so that small or tilted faces do not
+      // pick up adjacent colors. Leave the printed logo out of the center.
+      const step = i === 4 ? .04 : .022
+      for (let dy = -8; dy <= 8; dy++) for (let dx = -8; dx <= 8; dx++) {
+        if (i === 4 && Math.max(Math.abs(dx),Math.abs(dy)) < 7) continue
+        const [x,y] = point(i%3+dx*step,Math.floor(i/3)+dy*step)
+        const offset = (Math.round(y)*size+Math.round(x))*4
         channels.forEach((a,k) => a.push(image.data[offset+k]))
       }
       channels.forEach(a => a.sort((a,b) => a-b))
-      const median = channels.map(a => a[144])
-      if (Math.max(...median) < 55 || channels.some(a => a[260]-a[28] > 76)) uncertain.push(i)
+      const n = channels[0].length
+      const median = channels.map(a => a[Math.floor(n/2)])
+      if (Math.max(...median) < 55 ||
+          channels.some(a => a[Math.floor(.9*n)]-a[Math.floor(.1*n)] > 76)) uncertain.push(i)
       return median
     })
     return { samples, uncertain }

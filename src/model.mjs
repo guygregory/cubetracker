@@ -102,8 +102,13 @@ export class Tracker {
   constructor(state, rotation = '') {
     this.state = state
     this.rotation = rotation
+    this.preview = null
     this.evidence = new Map()
     this.candidates = []
+  }
+
+  get view() {
+    return this.preview ?? {state:this.state, rotation:this.rotation}
   }
 
   observe(grid) {
@@ -131,13 +136,19 @@ export class Tracker {
       }
     }
 
-    // A view change can reveal a previously invisible turn. Prefer a solution
-    // that explains both consecutive frames with a simple tilt or yaw.
+    // Preview a hidden turn on a simple tilt, without discarding alternatives.
+    // On a solved cube, B and F' can produce identical top views if the user
+    // also rolled the cube by 180 degrees. An aligned side view resolves it.
+    this.preview = null
     const from = centers(oriented(unchanged, prior))
-    if (possible.length > 1 && this.evidence.size === 1 && f !== from[2]) {
-      const hidden = possible.filter(s => face(s, from[2]) === face(unchanged, from[2]) &&
-        ['x',"x'",'y',"y'"].some(r => face(oriented(s, (prior+' '+r).trim()), 'F') === grid))
-      if (hidden.length === 1) possible = hidden
+    if (possible.length > 1 && this.evidence.size === 1 && f !== from[2] &&
+        possible.every(s => face(s, from[2]) === face(unchanged, from[2]))) {
+      const tilt = ['x',"x'",'y',"y'"].map(r => (prior+' '+r).trim())
+        .find(r => centers(oriented(unchanged,r))[2] === f)
+      if (tilt) {
+        const hidden = possible.filter(s => face(oriented(s,tilt), 'F') === grid)
+        if (hidden.length === 1) this.preview = {state:hidden[0], rotation:tilt}
+      }
     }
     if (possible.length === 1) {
       this.state = possible[0]

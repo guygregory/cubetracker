@@ -73,6 +73,14 @@ try {
         ctx.beginPath()
         ctx.roundRect(x,y,152,152,10)
         ctx.fill()
+        // On many physical cubes a manufacturer's logo obscures the middle
+        // of the white center sticker, even when the face is perfectly lit.
+        if (i === 4 && grid[i] === 'U') {
+          ctx.fillStyle = '#151722'
+          ctx.fillRect(x+43,y+43,66,66)
+          ctx.fillStyle = 'white'
+          ctx.fillRect(x+59,y+59,34,34)
+        }
         if (glare && i === 1) {
           ctx.fillStyle = 'white'
           ctx.fillRect(x+75,y+26,44,90)
@@ -162,18 +170,43 @@ try {
   await checkFace('F')
   await show('U')
   await checkFace('U')
+  await page.evaluate(() => window.paint())
   await page.click('#restart')
   await page.click('#confirm button[value=reset]')
   await wait('#count','0')
   assert.equal(await page.innerText('#count'),'0')
-  await page.click('#stop')
   await page.setViewportSize({width:375,height:790})
   await page.click('#how')
   await page.click('#manual .primary')
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
+  console.log('PASS hidden turn, reset and mobile viewport')
+
+  // A solved cube has rotational symmetry. The tilt should immediately show
+  // the changed row, and the requested adjacent view should confirm it.
+  cube.identity()
+  for (const [i,f] of [...'FRBL'].entries()) {
+    await show(f)
+    await wait('#count',String(i+1))
+  }
+  await show('F')
+  await wait('#instruction','Tilt the top')
+  await show('U')
+  await wait('#count','5')
+  await show('D')
+  await wait('h1','Live tracking')
+  await show('F')
+  await checkFace('F')
+  cube.move('B')
+  await show('U')
+  await checkFace('U')
+  await wait('#instruction','red center with white on top')
+  await show('R')
+  await checkFace('R')
+  assert.equal(await page.innerText('#status'),'Live')
+  await page.click('#stop')
   assert.deepEqual(errors,[])
   assert.ok(requests.every(r => r.method() === 'GET' && new URL(r.url()).origin === origin))
-  console.log('PASS hidden turn, reset, mobile viewport and same-origin GETs only')
+  console.log('PASS mobile solved scan, back turn, aligned confirmation and same-origin GETs only')
 } catch (error) {
   console.error(errors,await page.innerText('body'))
   throw error

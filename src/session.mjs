@@ -35,7 +35,8 @@ export class Session {
 
   display(rear) {
     if (this.tracker) {
-      return project([...this.tracker.state].map(f => this.names[f]), this.tracker.rotation, rear)
+      const {state, rotation} = this.tracker.view
+      return project([...state].map(f => this.names[f]), rotation, rear)
     }
     const stickers = faces.flatMap(f => this.scans[f]?.map(label) || Array(9).fill('blank'))
     return project(stickers, pose[this.current], rear)

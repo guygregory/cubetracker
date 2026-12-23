@@ -52,8 +52,25 @@ test('a tilt alone then a hidden back turn on a solved cube',() => {
   const after = new Cube().move('B')
   assert.deepEqual(tracker.observe(view(after,'')),{changed:false})
   assert.equal(tracker.state,solved)
-  assert.deepEqual(tracker.observe(view(after,"x'")),{changed:true})
+  const {ask} = tracker.observe(view(after,"x'"))
+  // The replica catches up on the tilt, before any extra view is supplied.
+  assert.equal(tracker.view.state,after.asString())
+  assert.equal(tracker.view.rotation,"x'")
+  assert.ok(faces.includes(ask))
+  assert.deepEqual(tracker.observe(view(after,pose[ask])),{changed:true})
   assert.equal(tracker.state,after.asString())
+})
+
+test('an aligned side view can correct an upside-down hidden-turn estimate',() => {
+  const tracker = new Tracker(solved)
+  const after = new Cube().move("F'")
+  const {ask} = tracker.observe(view(after,"x' z2"))
+  assert.ok(faces.includes(ask))
+  assert.equal(tracker.state,solved)
+  assert.equal(tracker.view.state,new Cube().move('B').asString())
+  tracker.observe(view(after,pose[ask]))
+  assert.equal(tracker.state,after.asString())
+  assert.equal(tracker.view.state,after.asString())
 })
 
 test('catch up after a short gap, including whole-cube rolls',() => {
@@ -115,4 +132,37 @@ test('impossible observations trigger guided recovery while preserving the repli
   for (const f of 'FRBLUD') session.observe(samples(face(fresh,f)))
   assert.ok(session.live)
   assert.equal(session.tracker.state,fresh)
+})
+
+test('a half-turn followed by a roll must not be mistaken for a hidden back turn',() => {
+  const tracker = new Tracker(solved)
+  const cube = new Cube().move('U2')
+  const {ask} = tracker.observe(view(cube,'y z'))
+  assert.ok(faces.includes(ask))
+  assert.equal(tracker.state,solved)
+  tracker.observe(view(cube,pose[ask]))
+  assert.equal(tracker.state,cube.asString())
+})
+
+test('all single layers and rolls of the scrambled cube match after a revealing view',() => {
+  for (const layer of 'URFDLBMES') for (const amount of ['',"'","2"]) {
+    const turn = layer+amount
+    const physical = initial.clone().move(turn)
+    const normalized = physical.clone().move(physical.upright()).asString()
+    for (const base of Object.values(pose)) for (const roll of ['', 'z', "z'", 'z2']) {
+      const rotation = (base+' '+roll).trim()
+      const tracker = new Tracker(initial.asString())
+      let result = tracker.observe(view(physical,rotation))
+      if (result.changed === false) {
+        // Rolling the whole cube and twisting the face pointing directly
+        // at the camera can look identical. Resolve that with an adjacent view.
+        assert.equal(tracker.state,initial.asString())
+        result = tracker.observe(view(physical,(rotation+' y').trim()))
+      }
+      for (let n=0; n<6 && result.ask; n++) {
+        result = tracker.observe(face(normalized,result.ask))
+      }
+      assert.equal(tracker.state,normalized,turn+' seen from '+rotation)
+    }
+  }
 })

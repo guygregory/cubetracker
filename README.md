@@ -37,9 +37,9 @@ The browser first denies camera access, then grants it for the tested origin. It
 
 ## Implementation and limits
 
-- The vision worker detects square contours and fits a perspective transform to the aligned grid. It samples nine patches, rejects high variation or darkness, then compares HSV colors against the six scanned centers. The initial prompts assume standard white/yellow, red/orange and blue/green opposite pairs.
+- The vision worker detects square contours and fits a perspective transform to the aligned grid. It samples nine patches, avoiding the printed logo in the middle of the center sticker. It rejects high variation or darkness, then compares HSV colors against the six scanned centers. The initial prompts assume standard white/yellow, red/orange and blue/green opposite pairs.
 - Cube.js models moves and rotations. Validation checks sticker counts, unique pieces, orientation sums and permutation parity. Tracking tries unchanged positions, single turns including middle slices, then up to two missed turns. Ambiguity can trigger another directed view or a fresh scan.
-- A single view cannot always distinguish a face turn from a whole-cube roll, or determine what happened out of sight. Tracking favors the shortest explanation and a simple tilt after a hidden move. Fast turns, glare, low contrast seams, unusual colors or a covered center can cause missed or incorrect readings.
+- A single view cannot always distinguish a face turn from a whole-cube roll, or determine what happened out of sight. If a simple tilt reveals a likely hidden turn, the replica can preview the change while **Checking**. An aligned side view confirms or corrects the estimate. Fast turns, glare, low contrast seams, unusual colors or a covered center can cause missed or incorrect readings.
 
 ## Hosting and third-party assets
 
