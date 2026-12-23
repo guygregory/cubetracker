@@ -5,7 +5,7 @@
 ## Use
 
 1. Allow camera access. Choose a camera and fit a single face squarely inside the guide. Use even light, with visible gaps between stickers. Keep the layers still throughout the scan.
-2. Starting with any face, rotate the whole cube to bring the side on the camera's right into view. Keep the top fixed. Repeat for all four sides, then return to the first face. Tilt to show the top, then the bottom. Follow the on-screen center colors.
+2. Starting with any face, rotate the whole cube in the direction shown in the preview. The direction cue adjusts when you mirror the preview. Keep the top fixed. Repeat for all four sides, then return to the first face. Tilt to show the top, then the bottom. Follow the on-screen center colors.
 3. Tracking begins after the six faces form a legal position. Turn one layer at a time, pausing to show a steady face. The tracker holds the last confirmed state while a turn is hidden. Show another face to reveal the change.
 4. If prompted, show the requested center with the specified neighbor above it. Keep the layers still during recovery. Use **Reset scan** to start over.
 
@@ -27,7 +27,13 @@ npm test
 npm run test:browser
 ```
 
-The browser suite uses Playwright Core with `/usr/bin/chromium` (override with `CHROMIUM`). It starts a temporary loopback server or tests the HTTPS origin specified by `SITE_URL`. It uses Chromium's simulated camera and known canvas frames to exercise OpenCV, scan validation, view controls, switching and recovery. Verify tracking separately with a physical cube and different lighting and cameras.
+The browser suite uses Playwright Core with `/usr/bin/chromium` (override with `CHROMIUM`). It starts a temporary loopback server by default. To check the published site in a fresh browser context, run
+
+```sh
+SITE_URL=https://cubetracker.guygregory.com/ npm run test:browser
+```
+
+The browser first denies camera access, then grants it for the tested origin. It uses Chromium's simulated camera and known canvas frames to exercise OpenCV, scan validation, view controls, switching and recovery. The suite checks that network requests are same-origin GETs. Verify tracking separately with a physical cube and different lighting and cameras.
 
 ## Implementation and limits
 

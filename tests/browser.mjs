@@ -7,9 +7,10 @@ import { serve } from './server.mjs'
 const server = process.env.SITE_URL ? null : serve()
 if (server) await once(server,'listening')
 const url = process.env.SITE_URL || 'http://127.0.0.1:'+server.address().port
+const origin = new URL(url).origin
 const browser = await chromium.launch({
   executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
-  args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream']
+  args:['--use-fake-device-for-media-stream']
 })
 const errors = []
 const requests = []
@@ -17,19 +18,37 @@ const watch = page => {
   page.on('pageerror',e => errors.push(String(e)))
   page.on('console',m => { if (m.type() === 'error') errors.push(m.text()) })
   page.on('request',r => requests.push(r))
-  page.setDefaultTimeout(8500)
+  page.setDefaultTimeout(server ? 10000 : 30000)
 }
 
 const page = await browser.newPage({viewport:{width:1280,height:860}})
 watch(page)
 try {
-  // Exercise the browser's own camera path with Chromium's built-in test device.
-  await page.goto(url)
+  // Use the browser's permission system with a test camera. Keep the default
+  // TLS checks, including when checking the deployed site in a fresh context.
+  const context = page.context()
+  await context.grantPermissions([],{origin})
+  const response = await page.goto(url)
+  assert.equal(response.status(),200)
+  assert.equal(new URL(page.url()).origin,origin)
+  assert.equal(await page.title(),'Cube Tracker')
+  assert.ok(await page.evaluate(() => isSecureContext && !!navigator.mediaDevices))
+  await page.click('#start')
+  await page.waitForSelector('#overlay.failed')
+  assert.match(await page.innerText('#error'),/blocked/)
+  assert.ok(await page.evaluate(() => document.querySelector('video').srcObject === null))
+  await context.grantPermissions(['camera'],{origin})
   await page.click('#start')
   await page.waitForFunction(() => document.getElementById('hint').textContent.includes('inside the guide'))
+  assert.ok(await page.evaluate(() => {
+    const video = document.querySelector('video')
+    return video.videoWidth > 0 && video.srcObject.getVideoTracks()[0].readyState === 'live'
+      && video.srcObject.getAudioTracks().length === 0
+  }))
+  assert.ok(requests.some(r => new URL(r.url()).pathname.endsWith('/vendor/opencv.js')))
   await page.click('#stop')
   assert.ok(await page.evaluate(() => document.querySelector('video').srcObject === null))
-  console.log('PASS Chromium test camera, local worker startup and stop')
+  console.log('PASS secure origin, denied permission, retry with Chromium test camera, OpenCV and stop')
 
   // Send deterministic frames through the real video, guide, vision and UI.
   await page.addInitScript(() => {
@@ -62,14 +81,9 @@ try {
       ctx.restore()
     }
     window.paint()
-    let deny = true
     const devices = ['One','Two','Broken'].map(label => ({kind:'videoinput',label,deviceId:label}))
     navigator.mediaDevices.enumerateDevices = async () => devices
     navigator.mediaDevices.getUserMedia = async ({video}) => {
-      if (deny) {
-        deny = false
-        throw new DOMException('Denied','NotAllowedError')
-      }
       const id = video.deviceId.exact
       if (id === 'Broken') throw new DOMException('Unavailable','NotReadableError')
       const stream = canvas.captureStream(15)
@@ -81,9 +95,6 @@ try {
     }
   })
   await page.reload()
-  await page.click('#start')
-  await page.waitForSelector('#overlay.failed')
-  assert.match(await page.innerText('#error'),/blocked/)
   await page.click('#start')
   await page.waitForSelector('#screen.active')
   const cube = new Cube().move("R U F' L D2 B R' U R2 B' L F")
@@ -104,7 +115,7 @@ try {
   await page.waitForFunction(() => window.device === 'Two')
   await wait('#hint','Already scanned')
   assert.equal(await page.innerText('#count'),'1')
-  console.log('PASS retry, glare, camera switch and duplicate face')
+  console.log('PASS glare, camera switch and duplicate face')
   for (const [i,f] of [...'RBL'].entries()) {
     await show(f)
     await wait('#count',String(i+2))
@@ -161,7 +172,7 @@ try {
   await page.click('#manual .primary')
   assert.ok(await page.evaluate(() => document.body.scrollWidth <= innerWidth))
   assert.deepEqual(errors,[])
-  assert.ok(requests.every(r => r.method() === 'GET' && new URL(r.url()).origin === new URL(url).origin))
+  assert.ok(requests.every(r => r.method() === 'GET' && new URL(r.url()).origin === origin))
   console.log('PASS hidden turn, reset, mobile viewport and same-origin GETs only')
 } catch (error) {
   console.error(errors,await page.innerText('body'))
