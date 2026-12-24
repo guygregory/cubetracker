@@ -1,13 +1,15 @@
-import { Session } from './session.mjs'
-import { draw } from './render.mjs'
-import { hsv, label } from './colors.mjs'
-import { project } from './model.mjs'
+import { Session, SteadyViews } from './session.mjs'
+import { Replica } from './render.mjs'
+import { hsv } from './colors.mjs'
+import { faces } from './model.mjs'
+import { distance } from './geometry.mjs'
 
 const $ = id => document.getElementById(id)
 const video = document.querySelector('video')
 const canvas = document.querySelector('canvas')
+const replica = new Replica(canvas)
 const sample = document.createElement('canvas')
-sample.width = sample.height = 360
+sample.height = 360
 const ctx = sample.getContext('2d',{willReadFrequently:true})
 const demo = ['white','red','blue','yellow','orange','green'].flatMap(c => Array(9).fill(c))
 const initial = $('instruction').textContent
@@ -18,8 +20,9 @@ let session = new Session()
 let rear = false
 let stream, worker, lastDevice, fallback, timer
 let busy = false
-let steady = '', since = 0, lastSeen = 0, accepted = ''
-for (let i=0; i<9; i++) $('marks').append(document.createElementNS('http://www.w3.org/2000/svg','polygon'))
+const steady = new SteadyViews()
+let lastSeen = 0, nextCapture = 0, accepted = ''
+let cameraPose = null
 
 function positionInstructions() {
   // Keep the current step next to the camera even when scrolled to the replica.
@@ -40,71 +43,113 @@ function refresh() {
   $('status').textContent = !count ? 'Preview' : !stream ? 'Paused' :
     review.length || ask ? 'Checking' : live ? 'Live' : 'Scanning'
   $('status').className = !count || !stream ? '' : live && !ask ? 'live' : 'scanning'
-  $('caption').textContent = !count ? 'Waiting for first face' :
-    rear ? 'Opposite the camera' : 'Facing the camera'
-  const stickers = count ? session.display(rear) : project(demo,'',rear)
-  draw(canvas,stickers)
+  caption($('marks').childElementCount/9)
+  const stickers = session.display(rear)
+  showCube()
   canvas.setAttribute('aria-label', count ?
     `3D cube, ${rear ? 'rear' : 'front'} view. Facing you: ${stickers.slice(18,27).join(', ')}` : 'Example of a solved cube')
   $('front').setAttribute('aria-pressed',!rear)
   $('rear').setAttribute('aria-pressed',rear)
 }
 
-function hint(text='', bad=[]) {
+function showCube(frame) {
+  const colors = session.count || cameraPose ? session.stickers : demo
+  // Preview new readable squares while the scan settles. A saved face
+  // always takes precedence, even if the current view is partially covered.
+  if (frame && !session.tracker) for (const view of frame.parts) {
+    if (session.scans[view.slot]) continue
+    const start = faces.indexOf(view.slot)*9
+    view.canonical.forEach((color,i) => {
+      if (color!=='?') colors[start+i] = color
+    })
+  }
+  replica.show(colors,session.tracker?.view.state,session.names,cameraPose,rear,!!stream)
+}
+
+function hint(text='') {
   if ($('hint').textContent !== text) {
     $('hint').hidden = !text
     $('hint').textContent = text
   }
-  Array.from($('marks').children).forEach((el,i) => el.classList.toggle('bad',bad.includes(i)))
 }
 
-function receive({samples,uncertain,vertices,missing}) {
-  // Small shifts can briefly hide a thin seam. Bridge a short detection
-  // gap, but never count a missing or uncertain frame as a reading.
+function caption(count) {
+  const text = stream && count && !rear ? count+(count===1 ? ' face in view' : ' faces in view') :
+    !session.count ? 'Waiting for first face' : rear ? 'Opposite the camera' : 'Facing the camera'
+  if ($('caption').textContent!==text) $('caption').textContent = text
+}
+
+function mark(views,parts=[]) {
+  caption(views.length)
+  const marks = $('marks')
+  $('guide').classList.toggle('detected',!!views.length)
+  while (marks.childElementCount>9*views.length) marks.lastChild.remove()
+  while (marks.childElementCount<9*views.length)
+    marks.append(document.createElementNS('http://www.w3.org/2000/svg','polygon'))
+  for (const [j,{side,vertices,uncertain}] of views.entries()) {
+    const bad = parts.find(p=>p.side===side)?.bad || uncertain
+    for (let i=0;i<9;i++) {
+      const el = marks.children[9*j+i]
+      const p = i+Math.floor(i/3)
+      el.setAttribute('points',[p,p+1,p+5,p+4].map(k=>vertices[k].join(',')).join(' '))
+      el.classList.toggle('bad',bad.includes(i))
+    }
+  }
+}
+
+function receive({views,orientation,size,focal,missing}) {
   const now = performance.now()
-  if (missing && steady && now-lastSeen < 230) return
-  $('guide').classList.toggle('detected',!missing)
-  // The SVG uses the worker's 360 px crop, including its 36 px margin.
-  // Mirroring the preview transforms both the guide and the video together.
-  if (vertices) Array.from($('marks').children).forEach((el,i) => {
-    const p = i+Math.floor(i/3)
-    el.setAttribute('points',[p,p+1,p+5,p+4].map(k => vertices[k].join(',')).join(' '))
-  })
-  if (missing || uncertain.length) {
-    steady = ''
-    if (missing) hint('Center one face inside the guide')
-    else hint('Uncover the marked squares or tilt slightly',uncertain)
+  if (missing) {
+    if (lastSeen && now-lastSeen<220) return
+    steady.clear()
+    mark([])
+    hint('Center the cube inside the guide')
     return
   }
-  const colors = samples.map(hsv)
-  const signature = colors.map(label).join('/')
+  const input = views.map(v=>({...v,samples:v.samples.map(hsv)}))
+  const frame = session.locate(input,orientation)
+  mark(views,frame?.parts)
+  if (!frame) {
+    steady.clear()
+    hint('Show two clear centers together')
+    return
+  }
   lastSeen = now
-  if (steady !== signature) {
-    steady = signature
-    since = now
-    hint('Hold steady…')
+  if (session.live && steady.rotatingLayer(frame,now)) return
+  const settled = steady.select(frame,now,session.live)
+  // Follow normal motion immediately. A large jump in the center frame
+  // can be a middle slice. Apply it together with the validated state so
+  // the renderer can animate the slice without first rolling the body.
+  const jump = session.live && cameraPose && distance(cameraPose.orientation,frame.orientation)>.65
+  if (!jump || settled) {
+    cameraPose = {orientation:frame.orientation,size,focal}
+    if (!jump || accepted===settled?.key) showCube(frame)
+  }
+  const blocked = views.some(v=>v.uncertain.length) || frame.parts.some(v=>v.bad.length)
+  const warning = 'Uncover the marked squares or tilt slightly'
+  if (!settled) {
+    hint(blocked ? warning : 'Hold steady…')
     return
   }
-  if (now-since < (session.live ? 230 : 460)) return
-  if (accepted === signature) {
-    if ($('hint').textContent === 'Hold steady…') hint()
+  if (accepted === settled.key) {
+    if (blocked) hint(warning)
+    else if ($('hint').textContent === 'Hold steady…') hint()
     return
   }
-  const result = session.observe(colors)
-  if (result.uncertain) {
-    hint('Tilt slightly to clear the highlighted squares',result.uncertain)
-    return
-  }
-  accepted = signature
+  const result = session.accept(settled)
+  if (result.started) cameraPose.orientation = session.orientation
+  accepted = settled.key
   refresh()
   if (result.invalid || result.recover) {
     accepted = ''
-    steady = ''
+    steady.clear()
     hint('Check the requested center color')
-  } else if (result.wrongFace || result.duplicate) {
-    hint(result.duplicate ? 'Already scanned · Rotate to the next face' : 'Check the requested face')
   } else if (result.ask) {
     hint(`Show the ${session.names[result.ask]} center`)
+  } else if (blocked || result.uncertain) {
+    hint(warning)
+  } else if (result.wrongFace || result.duplicate) {
+    hint(result.duplicate ? 'Already scanned · Show a new face' : 'Check the requested face')
   } else {
     hint()
   }
@@ -116,11 +161,19 @@ function capture() {
     timer = setTimeout(capture,100)
     return
   }
+  // Keep a single frame in flight. Count processing time toward the
+  // frame interval so slow devices always resume with the newest image.
+  nextCapture = performance.now()+1000/30
   const w = video.videoWidth, h = video.videoHeight
   const scale = Math.max(video.clientWidth/w,video.clientHeight/h)
-  const side = $('guide').clientHeight/.8/scale
-  ctx.drawImage(video,(w-side)/2,(h-side)/2,side,side,0,0,360,360)
-  const frame = ctx.getImageData(0,0,360,360)
+  const vw = video.clientWidth/scale, vh = video.clientHeight/scale
+  const width = Math.round(sample.height*vw/vh)
+  if (sample.width!==width) {
+    sample.width = width
+    $('marks').setAttribute('viewBox',`0 0 ${width} ${sample.height}`)
+  }
+  ctx.drawImage(video,(w-vw)/2,(h-vh)/2,vw,vh,0,0,width,sample.height)
+  const frame = ctx.getImageData(0,0,width,sample.height)
   worker.postMessage(frame,[frame.data.buffer])
 }
 
@@ -135,9 +188,11 @@ function stop() {
   stream = null
   video.pause()
   video.srcObject = null
-  accepted = steady = ''
+  accepted = ''
+  lastSeen = 0
+  steady.clear()
   $('screen').classList.remove('active')
-  $('guide').classList.remove('detected')
+  mark([])
   $('overlay').hidden = false
   $('stop').hidden = true
   $('start').querySelector('span').textContent = 'Start camera'
@@ -218,7 +273,7 @@ async function start(device) {
         return
       }
       if (!data.ready) receive(data)
-      timer = setTimeout(capture,80)
+      timer = setTimeout(capture,Math.max(0,nextCapture-performance.now()))
     }
   } catch (err) {
     failure(err.name === 'NotAllowedError' ?
@@ -248,7 +303,11 @@ $('confirm').onclose = () => {
   if ($('confirm').returnValue !== 'reset') return
   $('confirm').returnValue = ''
   session = new Session()
-  steady = accepted = ''
+  cameraPose = null
+  mark([])
+  accepted = ''
+  lastSeen = 0
+  steady.clear()
   hint()
   refresh()
 }

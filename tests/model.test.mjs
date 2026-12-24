@@ -166,3 +166,62 @@ test('all single layers and rolls of the scrambled cube match after a revealing 
     }
   }
 })
+
+test('every layer and camera direction resolves from three simultaneous faces',()=>{
+  const joint = (session,cube,rotation) => {
+    const seen = oriented(cube.asString(),rotation)
+    const frame = session.locate([...'FRU'].map(side=>({side,samples:samples(face(seen,side))})))
+    assert.ok(frame)
+    return session.accept(frame)
+  }
+  for (const source of [new Cube(),new Cube().move('U'),initial]) {
+    for (const layer of 'URFDLBMES') for (const suffix of ['',"'","2"]) {
+      for (const rotation of Object.values(pose)) {
+        const session = new Session()
+        joint(session,source,'')
+        joint(session,source,"y2 z'")
+        assert.ok(session.live)
+        assert.equal(joint(session,source,rotation).changed,false)
+        const next = source.clone().move(layer+suffix)
+        assert.equal(joint(session,next,rotation).changed,true)
+        assert.equal(session.tracker.state,next.move(next.upright()).asString())
+      }
+    }
+  }
+})
+
+test('a flickering edge does not interrupt scanning but turn evidence settles together',async()=>{
+  const {SteadyViews} = await import('../src/session.mjs')
+  const steady = new SteadyViews()
+  const frame = s => ({rotation:'',parts:[...'FRU'].map(slot=>({slot,canonical:[slot==='U'?s:slot]}))})
+  assert.equal(steady.select(frame('U'),0,false),undefined)
+  const result = steady.select(frame('?'),300,false)
+  assert.deepEqual(result.parts.map(v=>v.slot),['F','R'])
+  assert.equal(steady.select(frame('U'),330,true),undefined)
+  assert.equal(steady.select(frame('?'),510,true),undefined)
+  assert.equal(steady.select(frame('?'),670,true).parts.length,3)
+})
+
+test('a lone rotating side during a twist does not roll the whole replica',async()=>{
+  const {SteadyViews} = await import('../src/session.mjs')
+  const {identity,multiply,rotate} = await import('../src/geometry.mjs')
+  const steady = new SteadyViews()
+  const view = (orientation,slots) => ({orientation,parts:[...slots].map(slot=>({slot,bad:[]}))})
+  const corner = multiply(rotate(identity[0],.55),rotate(identity[1],-.75))
+  const twist = multiply(corner,rotate(identity[0],-.67))
+  assert.equal(steady.rotatingLayer(view(corner,'FRU'),100),false)
+  assert.equal(steady.rotatingLayer(view(twist,'R'),235),true)
+  assert.equal(steady.rotatingLayer(view(rotate(identity[2],.6),'F'),270),false)
+  assert.equal(steady.rotatingLayer(view(twist,'R'),620),false)
+  assert.equal(steady.rotatingLayer(view(corner,'FRU'),880),false)
+})
+
+test('tilting straight from the fourth side needs no return to the first center',()=>{
+  for (const [up,down] of [["y' x'","y' x"],["x' z2","x z2"],["x' z","x z'"]]) {
+    const session = new Session()
+    for (const r of ['','y','y2',"y'",up,down]) session.observe(samples(view(initial,r)))
+    assert.ok(session.live)
+    assert.equal(session.tracker.state,initial.asString())
+    assert.equal(session.display(false).slice(18,27).join(),[...view(initial,down)].map(c=>session.names[c]).join())
+  }
+})

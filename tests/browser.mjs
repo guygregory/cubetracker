@@ -3,6 +3,8 @@ import { once } from 'node:events'
 import assert from 'node:assert/strict'
 import Cube from '../vendor/cube.js'
 import { serve } from './server.mjs'
+import { photograph } from './frames.mjs'
+import { multiply, rotationMatrix } from '../src/geometry.mjs'
 
 const server = process.env.SITE_URL ? null : serve()
 if (server) await once(server,'listening')
@@ -57,6 +59,17 @@ try {
     canvas.height = 720
     const ctx = canvas.getContext('2d')
     const color = {U:'#f5f5f2',R:'#de1e14',F:'#1255d6',D:'#f1dd17',L:'#f7740b',B:'#1caf51'}
+    window.paintScene = polygons => {
+      ctx.fillStyle = '#67584c'
+      ctx.fillRect(0,0,960,720)
+      for (const {color,points} of polygons) {
+        ctx.fillStyle = 'rgb('+color.join(',')+')'
+        ctx.beginPath()
+        for (const p of points) ctx.lineTo(...p)
+        ctx.closePath()
+        ctx.fill()
+      }
+    }
     window.paint = (grid='',glare=false,compact=false) => {
       ctx.fillStyle = '#73787c'
       ctx.fillRect(0,0,960,720)
@@ -242,11 +255,93 @@ try {
   await show('R')
   await checkFace('R')
   assert.equal(await page.innerText('#status'),'Live')
+  console.log('PASS mobile solved scan, back turn and aligned confirmation')
+
+  await page.evaluate(()=>window.paint())
+  await page.click('#restart')
+  await page.click('#confirm button[value=reset]')
+  await page.locator('#flip').setChecked(false)
+  cube.identity()
+  cube.move("R U F' L D2 B R' U R2 B' L F")
+  const camera = options => photograph(cube.asString(),{width:960,height:720,size:330,...options})
+  const paint = frame => page.evaluate(polys=>window.paintScene(polys),frame.polygons)
+  const corner = camera({yaw:-.78,tilt:.55,roll:-.23})
+  const cover = index => {
+    const tile = corner.polygons[10*corner.visible.indexOf('R')+index+1]
+    return paint({polygons:[...corner.polygons,{...tile,color:[173,102,76]}]})
+  }
+  // A thumb hides the center, then moves onto a previously seen tile.
+  // No single camera frame contains all nine clear squares of this face.
+  await cover(4)
+  await wait('#count','2')
+  assert.equal(await page.locator('#marks polygon').count(),27)
+  assert.ok(await page.locator('#marks polygon.bad').count()>0)
+  await cover(1)
+  await wait('#count','3')
+  assert.equal(await page.locator('#marks polygon').count(),27)
+  await paint(camera({basis:multiply(corner.basis,rotationMatrix("y2 z'"))}))
+  await wait('h1','Live tracking')
+  await paint(camera({}))
+  await checkFace('F')
+  // Measure the painted silhouette in the replica canvas. Require its size
+  // to follow the camera even when the sticker colors never change.
+  const width = async () => page.locator('canvas').evaluate(el=>{
+    const ctx = el.getContext('2d')
+    const pixels = ctx.getImageData(0,0,el.width,el.height).data
+    let min=el.width, max=0
+    for (let i=0;i<pixels.length;i+=4) {
+      if (pixels[i+3]<200) continue
+      const x=i/4%el.width
+      min=Math.min(x,min)
+      max=Math.max(x,max)
+    }
+    return (max-min)/el.height
+  })
+  await page.waitForTimeout(550)
+  const close = await width()
+  assert.ok(close>.5 && close<.59)
+  await paint(camera({size:230}))
+  await page.waitForTimeout(850)
+  const far = await width()
+  assert.ok(far>.32 && far<.40 && far<close*.8)
+  await paint(corner)
+  await page.waitForSelector('#marks polygon:nth-child(27)')
+  await page.waitForTimeout(500)
+  // Record the actual painted intermediate frames. A polling selector
+  // can miss the entire quarter turn between two of its retries.
+  await page.evaluate(()=>{
+    const canvas = document.querySelector('canvas')
+    const ctx = canvas.getContext('2d')
+    window.animation = {steps:[],done:false}
+    const record = () => {
+      const move = canvas.dataset.turn
+      if (move) {
+        const data = ctx.getImageData(0,0,canvas.width,canvas.height).data
+        let sample=0
+        for (let i=0;i<data.length;i+=124) sample = (sample*31+data[i])|0
+        window.animation.steps.push({move,sample})
+      } else if (window.animation.steps.length) {
+        window.animation.done = true
+        return
+      }
+      requestAnimationFrame(record)
+    }
+    requestAnimationFrame(record)
+  })
+  cube.move('R')
+  await paint(camera({basis:corner.basis}))
+  await page.waitForFunction(()=>window.animation.done)
+  const steps = await page.evaluate(()=>window.animation.steps)
+  assert.deepEqual([...new Set(steps.map(s=>s.move))],['R'])
+  assert.ok(new Set(steps.map(s=>s.sample)).size>=3)
+  await checkFace('F')
+  assert.equal(await page.innerText('#status'),'Live')
+  console.log('PASS overlapping three-face scans with a hidden center, distance matching and animated right layer')
   await page.click('#stop')
   assert.ok(await page.isVisible('main > .intro'))
   assert.deepEqual(errors,[])
   assert.ok(requests.every(r => r.method() === 'GET' && new URL(r.url()).origin === origin))
-  console.log('PASS mobile solved scan, back turn, aligned confirmation and same-origin GETs only')
+  console.log('PASS camera shutdown and same-origin GETs only')
 } catch (error) {
   console.error(errors,await page.innerText('body'))
   throw error

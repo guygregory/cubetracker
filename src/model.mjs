@@ -48,7 +48,7 @@ export function oriented(str, rotation, rear = false) {
 // The four neighboring centers in top, right, bottom, left order as seen
 // from each face. A whole-cube rotation maps both the face and its top edge.
 const edges = { U:'BRFL', R:'UBDF', F:'URDL', D:'FRBL', L:'UFDB', B:'ULDR' }
-function rotate(grid, turns) {
+export function rotate(grid, turns) {
   for (let i = 0; i < turns; i++) grid = [2,5,8,1,4,7,0,3,6].map(j => grid[j])
   return grid
 }
@@ -75,8 +75,16 @@ function views(str, f) {
   return [0,1,2,3].map(i => rotate([...face(str,f)],i).join(''))
 }
 
-function matches(state, evidence) {
-  for (const [f, grid] of evidence) if (!views(state, f).includes(grid)) return false
+function agrees(actual,observed) {
+  for (let i=0;i<9;i++) if (observed[i]!=='?' && observed[i]!==actual[i]) return false
+  return true
+}
+
+function matches(state, evidence, aligned) {
+  for (const [f, grid] of evidence) {
+    const possible = aligned.has(f) ? [face(state,f)] : views(state,f)
+    if (!possible.some(view => agrees(view,grid))) return false
+  }
   return true
 }
 
@@ -104,6 +112,7 @@ export class Tracker {
     this.rotation = rotation
     this.preview = null
     this.evidence = new Map()
+    this.aligned = new Set()
     this.candidates = []
   }
 
@@ -111,28 +120,35 @@ export class Tracker {
     return this.preview ?? {state:this.state, rotation:this.rotation}
   }
 
-  observe(grid) {
+  observe(grid, joint) {
     const f = grid[4]
     const prior = this.rotation
     const unchanged = this.state
     // In recovery we ask for a specific up direction. This distinguishes
     // possibilities that look identical under a half roll (e.g. R and L').
-    if (this.requested && f !== this.requested) return { ask:this.requested }
-    this.evidence.set(f, grid)
-    let possible = this.candidates.filter(s => matches(s, this.evidence))
-    if (this.requested && possible.length) {
-      const aligned = possible.filter(s => face(s,f) === grid)
+    if (!joint && this.requested && f !== this.requested) return { ask:this.requested }
+    if (joint) {
+      for (const [side,cells] of joint.grids) {
+        this.evidence.set(side,cells)
+        this.aligned.add(side)
+      }
+    } else if (!this.aligned.has(f)) this.evidence.set(f,grid)
+    const fits = state => matches(state,this.evidence,this.aligned)
+    let possible = this.candidates.filter(fits)
+    if (!joint && this.requested && possible.length) {
+      const aligned = possible.filter(s => agrees(face(s,f),grid))
       if (!aligned.length) return { ask:this.requested }
       possible = aligned
+      this.aligned.add(f)
     }
-    if (!possible.length && matches(unchanged, this.evidence)) possible.push(unchanged)
+    if (!possible.length && fits(unchanged)) possible.push(unchanged)
     if (!possible.length) {
       const one = [...neighbors(Cube.fromString(unchanged))]
-      possible = one.map(c => c.asString()).filter(s => matches(s, this.evidence))
+      possible = one.map(c => c.asString()).filter(fits)
       if (!possible.length) {
         const unique = new Set()
         for (const c of one) for (const next of neighbors(c)) unique.add(next.asString())
-        possible = [...unique].filter(s => matches(s, this.evidence))
+        possible = [...unique].filter(fits)
       }
     }
 
@@ -141,30 +157,81 @@ export class Tracker {
     // also rolled the cube by 180 degrees. An aligned side view resolves it.
     this.preview = null
     const from = centers(oriented(unchanged, prior))
-    if (possible.length > 1 && this.evidence.size === 1 && f !== from[2] &&
+    if (!joint && possible.length > 1 && this.evidence.size === 1 && f !== from[2] &&
         possible.every(s => face(s, from[2]) === face(unchanged, from[2]))) {
       const tilt = ['x',"x'",'y',"y'"].map(r => (prior+' '+r).trim())
         .find(r => centers(oriented(unchanged,r))[2] === f)
       if (tilt) {
-        const hidden = possible.filter(s => face(oriented(s,tilt), 'F') === grid)
+        const hidden = possible.filter(s => agrees(face(oriented(s,tilt), 'F'),grid))
         if (hidden.length === 1) this.preview = {state:hidden[0], rotation:tilt}
       }
     }
+    if (!joint && possible.length>1 && this.evidence.size===1 && f===from[2]) {
+      const steady = possible.filter(s => agrees(face(oriented(s,prior),'F'),grid))
+      if (steady.length===1) this.preview = {state:steady[0],rotation:prior}
+    }
     if (possible.length === 1) {
       this.state = possible[0]
-      const rotation = rotations.find(r =>
-        face(oriented(this.state, (prior+' '+r).trim()), 'F') === grid)
-      const key = centers(oriented(this.state, (prior+' '+rotation).trim()))
-      this.rotation = this.requested ? pose[f] : rotations.find(r => centers(new Cube().move(r).asString()) === key)
+      if (joint) this.rotation = joint.rotation
+      else if (this.requested) this.rotation = pose[f]
+      else {
+        const rotation = rotations.find(r =>
+          agrees(face(oriented(this.state,(prior+' '+r).trim()),'F'),grid))
+        const key = centers(oriented(this.state,(prior+' '+rotation).trim()))
+        this.rotation = rotations.find(r => centers(new Cube().move(r).asString())===key)
+      }
       this.requested = null
       this.evidence.clear()
+      this.aligned.clear()
       this.candidates = []
       return { changed: this.state !== unchanged }
     }
 
     this.candidates = possible
+    if (!possible.length && [...this.evidence.values()].some(g=>g.includes('?'))) {
+      this.evidence.clear()
+      this.aligned.clear()
+      this.requested = null
+      return {insufficient:true}
+    }
     const ask = possible.length && nextFace(possible, this.evidence)
     this.requested = ask
     return ask ? { ask } : { recover: true }
   }
+}
+
+// All facelet permutations for a rigid cube viewed from a local camera frame.
+// For each detected face, map its row-major cells back to the saved cube.
+export const layouts = rotations.map(rotation => {
+  const indices = project(Array.from({length:54},(_,i)=>i),rotation)
+  const mapping = Object.fromEntries(faces.map(side => {
+    const ids = face(indices,side)
+    const slot = faces[Math.floor(ids[4]/9)]
+    const order = ids.map(i => i%9)
+    const inverse = order.map((_,i) => order.indexOf(i))
+    return [side,{slot,inverse}]
+  }))
+  return {rotation,mapping}
+})
+
+// Recover the actual layer path for an accepted state change. Slice moves
+// also change the center frame. Keep that change for the display animation.
+export function transition(state,move) {
+  const cube = Cube.fromString(state).move(move)
+  const correction = 'MES'.includes(move[0]) ? cube.upright() : ''
+  return {state:cube.move(correction).asString(),move,correction}
+}
+export function turnPath(before,after) {
+  if (before===after) return []
+  const one = []
+  for (const move of moves) {
+    const first = transition(before,move)
+    if (first.state===after) return [first]
+    one.push(first)
+  }
+  for (const first of one) for (const move of moves) {
+    const second = transition(first.state,move)
+    if (second.state===after) return [first,second]
+  }
+  return []
 }

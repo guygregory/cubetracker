@@ -1,0 +1,373 @@
+import {adjoining,fitPose} from './pose.mjs'
+import {hsv} from './colors.mjs'
+
+// Work in camera pixels until a set of neighboring planes has been matched.
+// Every quad winds clockwise in the image. Start at the most upright corner.
+const dist = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1])
+const middle = q => [0,1].map(k => (q[0][k]+q[1][k]+q[2][k]+q[3][k])/4)
+const area = q => ((q[2][0]-q[0][0])*(q[3][1]-q[1][1])-(q[2][1]-q[0][1])*(q[3][0]-q[1][0]))/2
+const upright = q => {
+  if (area(q)<0) q.reverse()
+  const score = q.map(([x,y]) => x+y)
+  const first = score.indexOf(Math.min(...score))
+  return q.slice(first).concat(q.slice(0,first))
+}
+
+function contours(cv,mask,lo,hi,solid=false) {
+  const all = new cv.MatVector(), hierarchy = new cv.Mat()
+  const polygon = new cv.Mat(), hull = new cv.Mat()
+  const result = []
+  try {
+    cv.findContours(mask,all,hierarchy,solid ? cv.RETR_EXTERNAL : cv.RETR_LIST,cv.CHAIN_APPROX_SIMPLE)
+    for (let i=0;i<all.size();i++) {
+      const c = all.get(i)
+      try {
+        const a = cv.contourArea(c)
+        if (a < lo || a > hi) continue
+        cv.convexHull(c,hull)
+        if (cv.contourArea(hull) > a*(solid ? 1.3 : 1.15)) continue
+        const perimeter = cv.arcLength(hull,true)
+        cv.approxPolyDP(hull,polygon,.04*perimeter,true)
+        if (polygon.rows !== 4) continue
+        const coords = polygon.data32S
+        const q = upright([0,2,4,6].map(j => [coords[j],coords[j+1]]))
+        const lengths = q.map((p,j) => dist(p,q[(j+1)%4]))
+        if (Math.min(...lengths)<.22*Math.max(...lengths)) continue
+        result.push({q,a,p:middle(q)})
+      } finally { c.delete() }
+    }
+    return result
+  } finally {
+    all.delete()
+    hierarchy.delete()
+    polygon.delete()
+    hull.delete()
+  }
+}
+
+// Perspective mapping of a 3 by 3 grid to its four measured outer corners.
+export function squareMap(q) {
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = q
+  const a=x1-x2, b=x3-x2, c=y1-y2, d=y3-y2
+  const sx=x0-x1+x2-x3, sy=y0-y1+y2-y3
+  const g=(sx*d-sy*b)/(a*d-b*c), h=(a*sy-c*sx)/(a*d-b*c)
+  return (u,v) => {
+    const w = 3+g*u+h*v
+    return [(3*x0+((1+g)*x1-x0)*u+((1+h)*x3-x0)*v)/w,
+            (3*y0+((1+g)*y1-y0)*u+((1+h)*y3-y0)*v)/w]
+  }
+}
+
+function acceptable(q,{width,height}) {
+  const a = area(q)
+  if (!(a > .025*height*height && a < 1.13*height*height)) return false
+  const lengths = q.map((p,i) => dist(p,q[(i+1)%4]))
+  if (Math.min(...lengths)<.10*height || Math.max(...lengths)>1.16*height ||
+      a<.21*Math.max(...lengths)**2) return false
+  for (let i=0;i<4;i++) {
+    const [x,y] = q[i]
+    if (!(x>=-.06*height && y>=-.06*height && x<=width+.06*height && y<=1.06*height)) return false
+    if (lengths[i]<.51*lengths[(i+2)%4]) return false
+  }
+  return true
+}
+
+// Each tile proposes its own two local grid directions. This separates
+// slanted planes with different foreshortening and works across a roll.
+function lattices(tiles) {
+  const groups = new Map()
+  for (const anchor of tiles) {
+    const {p,q,a} = anchor
+    const [u,v] = [1,3].map(i => [0,1].map(k => (q[i][k]+q[2][k]-q[0][k]-q[4-i][k])*.56))
+    const det = u[0]*v[1]-u[1]*v[0]
+    if (det < .54*a) continue
+    const options = []
+    for (const tile of tiles) {
+      if (tile.a<a*.4 || tile.a>a*2.45) continue
+      const x=tile.p[0]-p[0], y=tile.p[1]-p[1]
+      const du=(x*v[1]-y*v[0])/det, dv=(y*u[0]-x*u[1])/det
+      const i=Math.round(du), j=Math.round(dv)
+      const offset = Math.hypot(du-i,dv-j)
+      if (Math.abs(i)>2 || Math.abs(j)>2 || offset>.41) continue
+      options.push({i,j,offset,tile})
+    }
+    if (options.length<5) continue
+    for (let col=0;col<3;col++) for (let row=0;row<3;row++) {
+      const cells = []
+      for (const t of options) {
+        const i=t.i+col, j=t.j+row
+        if (i<0 || i>2 || j<0 || j>2) continue
+        const k = i+3*j
+        if (!cells[k] || cells[k].offset > t.offset) cells[k] = {...t,i,j}
+      }
+      const found = cells.filter(Boolean)
+      if (found.length<5 || new Set(found.map(t=>t.i)).size<3 ||
+          new Set(found.map(t=>t.j)).size<3) continue
+      const key = found.map(t => t.tile.id).sort((a,b) => a-b).join('/')
+      const score = found.reduce((s,t) => s+1-t.offset*.65,0)
+      if (!groups.has(key) || groups.get(key).score<score) groups.set(key,{found,score})
+    }
+  }
+  return [...groups.values()].sort((a,b)=>b.score-a.score)
+}
+
+function stickerPlanes(cv,image,own,strips) {
+  const {height:h} = image
+  const src = own(cv.matFromImageData(image)), edge = own(new cv.Mat())
+  cv.GaussianBlur(src,src,new cv.Size(5,5),0)
+  cv.Canny(src,edge,25,65)
+  cv.morphologyEx(edge,edge,cv.MORPH_CLOSE,own(cv.Mat.ones(3,3,cv.CV_8U)))
+  // The two contours of one sticker must only count as one piece of evidence.
+  const tiles = []
+  for (const t of contours(cv,edge,h*h*.0022,h*h*.13).sort((a,b)=>b.a-a.a)) {
+    if (t.a>h*h*.012 && strips.length<28) strips.push(t.q)
+    if (tiles.some(u => dist(u.p,t.p)<Math.sqrt(t.a)*.4)) continue
+    tiles.push({...t,id:tiles.length})
+    if (tiles.length>=60) break
+  }
+  const planes = [], complete = []
+  for (const {found,score} of lattices(tiles).slice(0,60)) {
+    // A good plane already explains these sticker centers. Re-fitting
+    // smaller subsets of it cannot reveal a different side of the cube.
+    if (complete.some(ids=>found.every(t=>ids.has(t.tile.id)))) continue
+    const from = own(cv.matFromArray(found.length,1,cv.CV_32FC2,found.flatMap(t=>[t.i+.5,t.j+.5])))
+    const to = own(cv.matFromArray(found.length,1,cv.CV_32FC2,found.flatMap(t=>t.tile.p)))
+    const transform = own(cv.findHomography(from,to,0))
+    if (transform.empty()) continue
+    const m = transform.data64F
+    const point = (x,y) => {
+      const w=m[6]*x+m[7]*y+m[8]
+      return [(m[0]*x+m[1]*y+m[2])/w,(m[3]*x+m[4]*y+m[5])/w]
+    }
+    const q = [point(0,0),point(3,0),point(3,3),point(0,3)]
+    if (!acceptable(q,image)) continue
+    let residual = 0
+    if (found.some(t => {
+      const p=point(t.i+.5,t.j+.5)
+      const unit=Math.sqrt(t.tile.a)
+      const cellArea=area([point(t.i,t.j),point(t.i+1,t.j),point(t.i+1,t.j+1),point(t.i,t.j+1)])
+      const deviation = dist(p,t.tile.p)/unit
+      residual += deviation
+      return deviation>.17 || cellArea<t.tile.a*.74 || cellArea>t.tile.a*2.3
+    })) continue
+    // A strip on an adjacent plane can appear to extend a row. Prefer
+    // the grid whose centers actually lie on one perspective plane.
+    const quad = upright(q)
+    const pose = fitPose(cv,[{side:'F',quad}],image.width,image.height)
+    if (!pose) continue
+    const strong = found.length>=7 && pose.residual<.055 && residual<.38
+    if (strong) complete.push(new Set(found.map(t=>t.tile.id)))
+    planes.push({quad,score:score-residual*4-pose.residual*18,strong,neighbors:pose.neighbors})
+  }
+  return planes.sort((a,b)=>b.score-a.score).filter((v,i,all) =>
+    !all.slice(0,i).some(u=>dist(middle(u.quad),middle(v.quad))<Math.sqrt(area(v.quad))*.46))
+}
+
+function junctions(image,q) {
+  const point = squareMap(q), {data,width} = image
+  const value = (u,v) => {
+    const [x,y] = point(u,v)
+    const i = (Math.round(y)*width+Math.round(x))*4
+    return Math.max(data[i],data[i+1],data[i+2])
+  }
+  let gaps = 0
+  for (const u of [1,2]) for (const v of [1,2]) {
+    const light = Math.max(value(u-.36,v),value(u+.36,v),value(u-.36,v-.36),value(u+.36,v+.36))
+    let dark = 0
+    for (let i=-4;i<=4;i++) for (let j=-4;j<=4;j++) {
+      if (value(u+i*.04,v+j*.04)<.82*light) dark++
+    }
+    if (dark>=3) gaps++
+  }
+  return gaps
+}
+
+// On a solved stickerless cube the outer color boundary is often clearer
+// than the seams. Find each color separately, including away from the image
+// center. A plain colored rectangle does not have recessed intersections.
+function solidPlanes(cv,image,own,strips) {
+  const {width:w,height:h,data} = image
+  const mask = own(new cv.Mat(h,w,cv.CV_8U))
+  const kernel = own(cv.Mat.ones(9,9,cv.CV_8U))
+  const regions = new Uint8Array(w*h)
+  const counts = new Uint32Array(6)
+  for (let i=0;i<regions.length;i++) {
+    const r=data[i*4], g=data[i*4+1], b=data[i*4+2]
+    const v=Math.max(r,g,b), d=v-Math.min(r,g,b)
+    if (v<60) continue
+    let group
+    if (d<v*.27 && v>=145) group=1
+    else if (d>v*.42) {
+      const hue = v===r ? (g-b)/d : v===g ? 2+(b-r)/d : 4+(r-g)/d
+      // Red and orange are opposite on a standard cube, so a solved pair
+      // can share a search mask. The actual samples retain the original hue.
+      group = hue<.65 || hue>5.25 ? 2 : hue<1.34 ? 3 : hue<2.94 ? 4 : 5
+    } else continue
+    regions[i]=group
+    counts[group]++
+  }
+  const planes = []
+  for (let group=1;group<counts.length;group++) {
+    if (counts[group]<h*h*.022) continue
+    const dest = mask.data
+    for (let i=0;i<dest.length;i++) dest[i] = regions[i]===group ? 255 : 0
+    cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel)
+    for (const {q} of contours(cv,mask,h*h*.009,h*h*1.12,true)) {
+      if (strips.length<48) strips.push(q)
+      if (!acceptable(q,image)) continue
+      const gaps = junctions(image,q)
+      if (gaps>=2) planes.push({quad:q,score:3+gaps,weak:gaps<3})
+    }
+  }
+  // After a turn, one color can fill a whole row and another the other
+  // two rows. Join these only if the seam lies at a projected third and
+  // the resulting face still has the recessed 3×3 grid intersections.
+  for (let i=0;i<strips.length;i++) for (const b of strips.slice(i+1)) {
+    const a = strips[i]
+    for (let u=0;u<4;u++) for (let v=0;v<4;v++) {
+      const length = dist(a[u],a[(u+1)%4])
+      if (dist(a[u],b[(v+1)%4])>length*.13 || dist(a[(u+1)%4],b[v])>length*.13) continue
+      const q=[a[(u+2)%4],a[(u+3)%4],b[(v+2)%4],b[(v+3)%4]]
+      if (!acceptable(q,image)) continue
+      const p = squareMap(q)
+      if (![1,2].some(k => dist(p(3,k),a[u])<.13*length && dist(p(0,k),a[(u+1)%4])<.13*length)) continue
+      const gaps = junctions(image,q)
+      if (gaps>=2) planes.push({quad:upright(q),score:3+gaps,weak:gaps<3})
+    }
+  }
+  return planes
+}
+
+// When one band is intact but the rest of a face is split by matching
+// colors on the next side, extrapolate the band and verify the missing
+// intersections and the outer silhouette in the image.
+function extendBands(cv,image,strips) {
+  const planes = []
+  for (const strip of strips) for (let i=0;i<4;i++) {
+    const [a,b,c,d] = strip.map((_,k)=>strip[(i+k)%4])
+    const width = dist(a,b)
+    const ratio = 2*width/(dist(b,c)+dist(a,d))
+    if (width<image.height*.28 || ratio<1.22 || ratio>4.2) continue
+    const factor = ratio>2.35 ? 3 : 1.5
+    const extend = (p,q) => p.map((v,k)=>v+(q[k]-v)*factor)
+    const quad = [a,b,extend(b,c),extend(a,d)]
+    if (!acceptable(quad,image) || junctions(image,quad)<3) continue
+    const pose = fitPose(cv,[{side:'F',quad}],image.width,image.height)
+    if (!pose || pose.residual>.075) continue
+    const point = squareMap(quad)
+    let edges = 0
+    const index = (u,v) => {
+      const [x,y] = point(u,v)
+      return (Math.round(y)*image.width+Math.round(x))*4
+    }
+    for (const u of [.5,1.5,2.5]) {
+      const inner=index(u,2.72), outer=index(u,3.22)
+      if ([0,1,2].some(k=>Math.abs(image.data[inner+k]-image.data[outer+k])>36)) edges++
+    }
+    if (edges>=2) planes.push({quad:upright(quad),score:4-pose.residual*15})
+  }
+  return planes
+}
+
+function read(image,{side,quad}) {
+  const {width,height,data} = image
+  const point = squareMap(quad)
+  const vertices = Array.from({length:16},(_,i) => point(i%4,Math.floor(i/4)).map(Math.round))
+  const uncertain = []
+  const samples = Array.from({length:9},(_,i) => {
+    const channels = [[],[],[]]
+    // Avoid a center logo, the rounded corners, and neighboring faces.
+    const step = i===4 ? .04 : .029
+    const radius = i===4 ? 8 : 6
+    for (let dy=-radius;dy<=radius;dy++) for (let dx=-radius;dx<=radius;dx++) {
+      if (i===4 && (Math.max(Math.abs(dx),Math.abs(dy))<7 ||
+                    Math.min(Math.abs(dx),Math.abs(dy))>4)) continue
+      const [x,y] = point(i%3+.5+dx*step,Math.floor(i/3)+.5+dy*step)
+      if (!(x>=0 && y>=0 && x<=width-1 && y<=height-1)) continue
+      const offset = (Math.round(y)*width+Math.round(x))*4
+      for (let k=0;k<3;k++) channels[k].push(data[offset+k])
+    }
+    channels.forEach(a=>a.sort((a,b)=>a-b))
+    const n=channels[0].length, median=channels.map(a=>a[Math.floor(n/2)] ?? 0)
+    const tail=Math.floor(n*(i===4 ? .20 : .10))
+    const [h,s,v] = hsv(median)
+    // A muted warm patch (often a finger or background) is poor evidence
+    // for a saturated red/orange tile, even if the entire patch is covered.
+    const muted = (h<47 || h>335) && s>.26 && s<.68
+    if (n<40 || v<55 || muted ||
+        channels.some(a=>a[n-1-tail]-a[tail]>76)) uncertain.push(i)
+    return median
+  })
+  return {side,samples,uncertain,vertices}
+}
+
+export function detect(cv,image) {
+  const mats = []
+  const own = mat => { mats.push(mat); return mat }
+  const {width,height} = image
+  try {
+    const strips = []
+    const found = stickerPlanes(cv,image,own,strips)
+    // Solved faces with faint seams still need the full color pass. Skip
+    // it when strong tile grids already account for every expected side.
+    const front = found[0]
+    const covered = front?.strong && front.neighbors.every(n=>found.some(v=>
+      v!==front && v.strong && adjoining(front.quad,v.quad)?.side===n.side))
+    if (!covered && found.length<3) found.push(...solidPlanes(cv,image,own,strips))
+    if (!found.some(v=>!v.weak)) found.push(...extendBands(cv,image,strips))
+    const center = [width/2,height/2]
+    const planes = []
+    // A fragment with two visible junctions can support an adjacent
+    // plane but cannot displace a complete grid with the same center.
+    for (const plane of found.sort((a,b)=>Number(!!a.weak)-Number(!!b.weak) || b.score-a.score)) {
+      const quad = plane.quad
+      const pos = middle(quad), span = Math.sqrt(area(quad))
+      const offset = dist(pos,center)/height
+      if (offset>.55 || planes.some(other=>dist(pos,other.pos)<span*.28)) continue
+      planes.push({...plane,pos,rank:span*(1-offset*.7+plane.score*.035)})
+    }
+    planes.sort((a,b)=>b.rank-a.rank)
+    let best
+    for (const front of planes) {
+      if (front.weak) continue
+      const primary = {side:'F',quad:front.quad}
+      const adjacent = []
+      for (const other of planes) {
+        if (other===front) continue
+        const link = adjoining(front.quad,other.quad)
+        if (link && !adjacent.some(v=>v.side===link.side)) adjacent.push(link)
+      }
+      const groups = []
+      for (const v of adjacent) for (const w of adjacent) {
+        if (v.side<w.side && adjoining(v.quad,w.quad)) groups.push([primary,v,w])
+      }
+      groups.push(...adjacent.map(v=>[primary,v]),[primary])
+      for (const group of groups) {
+        if (group.length <= (best?.views.length || 0)) break
+        const pose = fitPose(cv,group,width,height)
+        if (!pose) continue
+        const views = group.map(view=>read(image,view))
+        if (views[0].uncertain.length>4 || views.slice(1).some(v=>v.uncertain.length>3)) continue
+        best = {views,pose}
+        break
+      }
+      if (best?.views.length===3) break
+    }
+    if (!best) return {missing:true}
+
+    // Prefer measured planes. Only after choosing the best measured group
+    // can its pose help find a partially covered neighbor. Still require
+    // visible grid intersections, and sample only actual camera pixels.
+    const {views,pose} = best
+    const minimum = views.length>1 ? 2 : 3
+    for (const neighbor of pose.neighbors) {
+      if (views.length===3 || !acceptable(neighbor.quad,image)) continue
+      if (junctions(image,neighbor.quad)<minimum) continue
+      const extra = read(image,neighbor)
+      if (extra.uncertain.length<=3) views.push(extra)
+    }
+    return {views,orientation:pose.orientation,size:pose.size,focal:pose.focal}
+  } finally {
+    for (const mat of mats) mat.delete()
+  }
+}

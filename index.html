@@ -31,7 +31,7 @@
   <main class="wrap">
     <section class="intro" aria-live="polite">
       <div><h1 id="title">Scan your cube</h1>
-        <p id="instruction">Start the camera and show each face of your 3×3 cube without twisting any layers.</p>
+        <p id="instruction">Start the camera and slowly rotate your 3×3 cube. Keep the layers still until all six faces are scanned.</p>
       </div>
       <div id="progress">
         <div><strong id="count">0</strong> of 6 faces scanned</div>
@@ -49,8 +49,8 @@
             <video playsinline muted autoplay></video>
             <div id="guide" aria-hidden="true">
               <i></i><i></i><i></i><i></i>
-              <svg id="marks" viewBox="36 36 288 288"></svg>
             </div>
+            <svg id="marks" aria-hidden="true" preserveAspectRatio="none"></svg>
           </div>
           <div id="overlay">
             <p id="error" role="alert"></p>
@@ -85,9 +85,9 @@
       <button aria-label="Close" class="close"><svg><use href="#close"/></svg></button>
       <h2 id="manual-title">How to use Cube Tracker</h2>
       <ol>
-        <li><b>Line up one face</b>Allow camera access. Fill the guide with one face in even light. Keep all nine squares visible and steady.</li>
-        <li><b>Scan the four sides</b>Turn the whole cube in the direction shown in the instructions. Keep the top fixed. Repeat until you return to the first face.</li>
-        <li><b>Show the top and bottom</b>Tilt the top toward the camera, then tilt the other way to show the bottom. Keep the layers still until live tracking begins.</li>
+        <li><b>Center the cube</b>Allow camera access. Hold the cube in even light. Angle it slightly so the camera can see two or three faces together.</li>
+        <li><b>Rotate the whole cube</b>Hold each view steady for a moment. Keep a familiar edge visible as you turn. The guides follow each face and the replica follows its angle and size.</li>
+        <li><b>Reveal hidden squares</b>Move your fingers away from highlighted squares or tilt to reduce glare. Show the top and bottom too. Keep the layers still until all six faces pass the check.</li>
         <li><b>Follow your turns</b>Turn one layer at a time, pausing between turns. Show another side to reveal a hidden turn. If asked, show the indicated center color.</li>
       </ol>
       <p>Front faces the camera. Rear shows the opposite side. Mirroring only flips the camera preview.</p>

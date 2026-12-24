@@ -109,7 +109,8 @@ video { width: 100%; height: 100%; object-fit: cover }
 #guide i:nth-child(4) { bottom: 0; transform: rotate(270deg) }
 .active #guide { color: white; box-shadow: 0 0 0 500px #08102166; border-radius: 12px }
 #marks { display: none; width: 100%; height: 100%; overflow: visible; stroke: #ffffff70; stroke-width: 1.6 }
-.active .detected #marks { display: block }
+.active .detected + #marks { display: block }
+.active #guide.detected { opacity: .34; box-shadow: none }
 #marks .bad { fill: #ffab223b; stroke: #ffbd34; stroke-width: 5 }
 #overlay { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; padding: 12px }
 #overlay.failed { background: #111c2fee }
@@ -127,17 +128,7 @@ video { width: 100%; height: 100%; object-fit: cover }
   display: grid;
   place-items: center;
 }
-.replica::before {
-  content: '';
-  position: absolute;
-  bottom: 9%;
-  width: 63%;
-  height: 13%;
-  border-radius: 50%;
-  background: radial-gradient(closest-side,#182b5080,transparent);
-  filter: blur(10px);
-}
-canvas { position: absolute; height: 92%; top: 2%; max-width: 100%; object-fit: contain }
+canvas { position: absolute; inset: 0; width: 100%; height: 100% }
 .foot { min-height: 66px; font-size: 14px; font-weight: 600; color: #435068 }
 .mirror { gap: 8px; cursor: pointer }
 #flip { appearance: none; margin: 0 0 0 4px; background: #c6cedc; border-radius: 22px; width: 38px; height: 22px; padding: 3px }
