@@ -1,11 +1,12 @@
-import {adjoining,fitPose} from './pose.mjs'
-import {hsv,white,yellowLimit} from './colors.mjs'
+import {adjoining,fitPose,fitTiles,projection} from './pose.mjs'
+import {cameraPoint,corners} from './geometry.mjs'
+import {refine} from './refine.mjs'
+import {white,yellowLimit} from './colors.mjs'
+import {acceptable,area,boundary,dist,divided,junctions,read,silhouette,squareMap,supportedView,trackedView} from './grid.mjs'
 
 // Work in camera pixels until a set of neighboring planes has been matched.
 // Every quad winds clockwise in the image. Start at the most upright corner.
-const dist = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1])
 const middle = q => [0,1].map(k => (q[0][k]+q[1][k]+q[2][k]+q[3][k])/4)
-const area = q => ((q[2][0]-q[0][0])*(q[3][1]-q[1][1])-(q[2][1]-q[0][1])*(q[3][0]-q[1][0]))/2
 const upright = q => {
   if (area(q)<0) q.reverse()
   const score = q.map(([x,y]) => x+y)
@@ -13,12 +14,13 @@ const upright = q => {
   return q.slice(first).concat(q.slice(0,first))
 }
 
-function contours(cv,mask,lo,hi,solid=false,outlines) {
+function contours(cv,mask,lo,hi,{solid=false,outlines,x=0,y=0}={}) {
   const all = new cv.MatVector(), hierarchy = new cv.Mat()
   const polygon = new cv.Mat(), hull = new cv.Mat()
   const result = []
   try {
-    cv.findContours(mask,all,hierarchy,solid ? cv.RETR_EXTERNAL : cv.RETR_LIST,cv.CHAIN_APPROX_SIMPLE)
+    cv.findContours(mask,all,hierarchy,solid ? cv.RETR_EXTERNAL : cv.RETR_LIST,
+      cv.CHAIN_APPROX_SIMPLE,new cv.Point(x,y))
     for (let i=0;i<all.size();i++) {
       const c = all.get(i)
       try {
@@ -58,40 +60,13 @@ function contours(cv,mask,lo,hi,solid=false,outlines) {
   }
 }
 
-// Perspective mapping of a 3 by 3 grid to its four measured outer corners.
-export function squareMap(q) {
-  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = q
-  const a=x1-x2, b=x3-x2, c=y1-y2, d=y3-y2
-  const sx=x0-x1+x2-x3, sy=y0-y1+y2-y3
-  const g=(sx*d-sy*b)/(a*d-b*c), h=(a*sy-c*sx)/(a*d-b*c)
-  return (u,v) => {
-    const w = 3+g*u+h*v
-    return [(3*x0+((1+g)*x1-x0)*u+((1+h)*x3-x0)*v)/w,
-            (3*y0+((1+g)*y1-y0)*u+((1+h)*y3-y0)*v)/w]
-  }
-}
-
-function acceptable(q,{width,height}) {
-  const a = area(q)
-  if (!(a > .025*height*height && a < 1.13*height*height)) return false
-  const lengths = q.map((p,i) => dist(p,q[(i+1)%4]))
-  if (Math.min(...lengths)<.10*height || Math.max(...lengths)>1.16*height ||
-      a<.21*Math.max(...lengths)**2) return false
-  for (let i=0;i<4;i++) {
-    const [x,y] = q[i]
-    if (!(x>=-.06*height && y>=-.06*height && x<=width+.06*height && y<=1.06*height)) return false
-    if (lengths[i]<.51*lengths[(i+2)%4]) return false
-  }
-  return true
-}
-
 // Each tile proposes its own two local grid directions. This separates
 // slanted planes with different foreshortening and works across a roll.
 function lattices(tiles) {
   const groups = new Map()
   for (const anchor of tiles) {
     const {p,q,a} = anchor
-    const [u,v] = [1,3].map(i => [0,1].map(k => (q[i][k]+q[2][k]-q[0][k]-q[4-i][k])*.56))
+    const [u,v] = [1,3].map(i => [0,1].map(k => (q[i][k]+q[2][k]-q[0][k]-q[4-i][k])*.58))
     const det = u[0]*v[1]-u[1]*v[0]
     if (det < .54*a) continue
     const options = []
@@ -104,7 +79,7 @@ function lattices(tiles) {
       if (Math.abs(i)>2 || Math.abs(j)>2 || offset>.41) continue
       options.push({i,j,offset,tile})
     }
-    if (options.length<5) continue
+    if (options.length<3) continue
     for (let col=0;col<3;col++) for (let row=0;row<3;row++) {
       const cells = []
       for (const t of options) {
@@ -114,8 +89,8 @@ function lattices(tiles) {
         if (!cells[k] || cells[k].offset > t.offset) cells[k] = {...t,i,j}
       }
       const found = cells.filter(Boolean)
-      if (found.length<5 || new Set(found.map(t=>t.i)).size<3 ||
-          new Set(found.map(t=>t.j)).size<3) continue
+      if (found.length<3 || new Set(found.map(t=>t.i)).size<2 ||
+          new Set(found.map(t=>t.j)).size<2) continue
       const key = found.map(t => t.tile.id).sort((a,b) => a-b).join('/')
       const score = found.reduce((s,t) => s+1-t.offset*.65,0)
       if (!groups.has(key) || groups.get(key).score<score) groups.set(key,{found,score})
@@ -124,11 +99,20 @@ function lattices(tiles) {
   return [...groups.values()].sort((a,b)=>b.score-a.score)
 }
 
-function stickerPlanes(cv,image,own,strips) {
+function stickerPlanes(cv,image,own,strips,partial) {
   const {height:h} = image
   const src = own(cv.matFromImageData(image)), edge = own(new cv.Mat())
   cv.GaussianBlur(src,src,new cv.Size(5,5),0)
-  cv.Canny(src,edge,25,65)
+  cv.Canny(src,edge,18,38)
+  // A shallow groove or a change of hue may have little luminance
+  // contrast. Include local changes in any color channel before closing.
+  const wider=own(new cv.Mat())
+  cv.morphologyEx(src,wider,cv.MORPH_GRADIENT,own(cv.Mat.ones(5,5,cv.CV_8U)))
+  const contrast=wider.data, maskEdge=edge.data
+  for (let n=0;n<maskEdge.length;n++) {
+    const i=n*4
+    if (Math.max(contrast[i],contrast[i+1],contrast[i+2])>22) maskEdge[n]=255
+  }
   cv.morphologyEx(edge,edge,cv.MORPH_CLOSE,own(cv.Mat.ones(3,3,cv.CV_8U)))
   // The two contours of one sticker must only count as one piece of evidence.
   const tiles = []
@@ -139,7 +123,11 @@ function stickerPlanes(cv,image,own,strips) {
     if (tiles.length>=60) break
   }
   const planes = [], complete = []
-  for (const {found,score} of lattices(tiles).slice(0,60)) {
+  const ranked = lattices(tiles)
+  partial.push(...ranked.slice(0,10))
+  const full = ranked.filter(({found})=>found.length>=5 && new Set(found.map(t=>t.i)).size===3 &&
+    new Set(found.map(t=>t.j)).size===3)
+  for (const {found,score} of full.slice(0,60)) {
     // A good plane already explains these sticker centers. Re-fitting
     // smaller subsets of it cannot reveal a different side of the cube.
     if (complete.some(ids=>found.every(t=>ids.has(t.tile.id)))) continue
@@ -161,7 +149,7 @@ function stickerPlanes(cv,image,own,strips) {
       const cellArea=area([point(t.i,t.j),point(t.i+1,t.j),point(t.i+1,t.j+1),point(t.i,t.j+1)])
       const deviation = dist(p,t.tile.p)/unit
       residual += deviation
-      return deviation>.17 || cellArea<t.tile.a*.74 || cellArea>t.tile.a*2.3
+      return deviation>.17 || cellArea<t.tile.a*.74 || cellArea>t.tile.a*2.55
     })) continue
     // A strip on an adjacent plane can appear to extend a row. Prefer
     // the grid whose centers actually lie on one perspective plane.
@@ -177,78 +165,6 @@ function stickerPlanes(cv,image,own,strips) {
   }
   return planes.sort((a,b)=>b.score-a.score).filter((v,i,all) =>
     !all.slice(0,i).some(u=>dist(middle(u.quad),middle(v.quad))<Math.sqrt(area(v.quad))*.46))
-}
-
-function junctions(image,q) {
-  const point = squareMap(q), {data,width} = image
-  const value = (u,v) => {
-    const [x,y] = point(u,v)
-    const i = (Math.round(y)*width+Math.round(x))*4
-    return Math.max(data[i],data[i+1],data[i+2])
-  }
-  let gaps = 0
-  for (const u of [1,2]) for (const v of [1,2]) {
-    const light = Math.max(value(u-.36,v),value(u+.36,v),value(u-.36,v-.36),value(u+.36,v+.36))
-    let dark = 0
-    for (let i=-4;i<=4;i++) for (let j=-4;j<=4;j++) {
-      if (value(u+i*.04,v+j*.04)<.82*light) dark++
-    }
-    if (dark>=3) gaps++
-  }
-  return gaps
-}
-
-// A single band can have dark seams along its length, but it has no
-// three-way split across its width. Look for contrast across BOTH sets of
-// dividers. On a stickerless face it may exist only at the four recesses.
-function divided({width,height,data},q) {
-  const point = squareMap(q)
-  const sample = (u,v) => {
-    const [x,y] = point(u,v)
-    if (x<0 || y<0 || x>width-1 || y>height-1) return -1
-    return (Math.round(y)*width+Math.round(x))*4
-  }
-  function split(vertical,line,t) {
-    const at = u=>vertical ? sample(u,t) : sample(t,u)
-    const left = at(line-.28), right = at(line+.28)
-    if (left<0 || right<0) return false
-    let contrast = 0
-    for (let k=0;k<3;k++) contrast = Math.max(contrast,Math.abs(data[left+k]-data[right+k]))
-    if (contrast>=30) return true
-    for (let s=-3;s<=3;s++) {
-      const i=at(line+s*.05)
-      if (i<0) continue
-      for (let k=0;k<3;k++) if (Math.min(data[left+k],data[right+k])-data[i+k]>=16) return true
-    }
-    return false
-  }
-  // Two columns have a real seam at one half, exactly where a 3x3
-  // should have tile interiors. Follow that valley across both outer
-  // rows, away from rounded corners and any logo on the center tile.
-  function middleSeam(vertical,t) {
-    const value = u=>{
-      const i = vertical ? sample(u,t) : sample(t,u)
-      return i<0 ? 0 : Math.max(data[i],data[i+1],data[i+2])
-    }
-    const light = Math.min(value(1.18),value(1.82))
-    for (let i=-5;i<=5;i++) {
-      if (light-value(1.5+i*.04)>Math.max(16,light*.22)) return true
-    }
-    return false
-  }
-  for (const vertical of [true,false]) for (const line of [1,2]) {
-    let hits = 0
-    for (const t of [.5,1.5,2.5]) if (split(vertical,line,t)) hits++
-    // Several samples of one recess count as just one intersection.
-    if (hits<2) for (const t of [1,2]) {
-      if ([0,-.06,.06].some(d=>split(vertical,line,t+d))) hits++
-    }
-    if (hits<2) return false
-  }
-  for (const vertical of [true,false]) {
-    if ([.4,.6,2.4,2.6].every(t=>middleSeam(vertical,t))) return false
-  }
-  return true
 }
 
 // With two faces, the shared edge joins one of three opposite pairs of
@@ -299,10 +215,10 @@ function outlinePlanes(cv,image,outline) {
 // center. A plain colored rectangle does not have recessed intersections.
 function solidPlanes(cv,image,own,strips) {
   const {width:w,height:h,data} = image
-  const mask = own(new cv.Mat(h,w,cv.CV_8U))
+  const mask = own(new cv.Mat())
   const kernel = own(cv.Mat.ones(9,9,cv.CV_8U))
   const regions = new Uint8Array(w*h)
-  const counts = new Uint32Array(6)
+  const bounds = Array.from({length:6},()=>({count:0,left:w,right:0,top:h,bottom:0}))
   for (let i=0;i<regions.length;i++) {
     const r=data[i*4], g=data[i*4+1], b=data[i*4+2]
     const v=Math.max(r,g,b), d=v-Math.min(r,g,b)
@@ -312,25 +228,49 @@ function solidPlanes(cv,image,own,strips) {
     // A hand or dark wood can join the cube to its background in the
     // silhouette mask. Require stronger saturation in dim reds and
     // oranges here, without throwing away measured sticker values.
-    const mutedWarm = hue<.78 && d<v*(v<155 ? .81 : .68)
-    if (v>=130 && white(hue*60,d/v,v)) group=1
+    const mutedWarm = hue<.78 && d<v*(v<155 ? .83 : .78)
+    if ((v>=182 || (d<.23*v && v>=135)) && white(hue*60,d/v,v)) group=1
     else if (d>v*.42 && !mutedWarm) {
       // Red and orange are opposite on a standard cube, so a solved pair
       // can share a search mask. The actual samples retain the original hue.
       group = hue<.65 || hue>5.25 ? 2 : hue<yellowLimit/60 ? 3 : hue<2.94 ? 4 : 5
     } else continue
     regions[i]=group
-    counts[group]++
+    const box=bounds[group], x=i%w, y=(i-x)/w
+    box.count++
+    box.left=Math.min(box.left,x)
+    box.right=Math.max(box.right,x)
+    box.top=Math.min(box.top,y)
+    box.bottom=y
   }
   const planes = [], outlines = []
+  for (const b of bounds.slice(1)) {
+    const all=bounds[0]
+    all.count+=b.count
+    all.left=Math.min(all.left,b.left)
+    all.top=Math.min(all.top,b.top)
+    all.right=Math.max(all.right,b.right)
+    all.bottom=Math.max(all.bottom,b.bottom)
+  }
   // The combined silhouette can recover a mixed face whose individual
   // colors only form narrow rectangles or L shapes.
-  for (let group=0;group<counts.length;group++) {
-    if (group && counts[group]<h*h*.022) continue
+  for (const [group,box] of bounds.entries()) {
+    if (!box.count || (group && box.count<h*h*.022)) continue
+    // Closing each full-size color mask is expensive on a phone. The
+    // 9×9 kernel touches up to eight pixels across dilation and erosion.
+    const x=Math.max(0,box.left-8), y=Math.max(0,box.top-8)
+    const width=Math.min(w,box.right+9)-x, height=Math.min(h,box.bottom+9)-y
+    mask.create(height,width,cv.CV_8U)
     const dest = mask.data
-    for (let i=0;i<dest.length;i++) dest[i] = (group ? regions[i]===group : regions[i]) ? 255 : 0
+    let n=0
+    for (let j=y;j<y+height;j++) {
+      const start=j*w+x
+      for (let i=start;i<start+width;i++)
+        dest[n++] = (group ? regions[i]===group : regions[i]) ? 255 : 0
+    }
     cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel)
-    for (const {q} of contours(cv,mask,h*h*.009,h*h*1.12,true,!group && outlines)) {
+    const options = {solid:true,x,y,outlines:!group && outlines}
+    for (const {q} of contours(cv,mask,h*h*.009,h*h*1.12,options)) {
       if (group && strips.length<48) strips.push(q)
       if (!acceptable(q,image)) continue
       if (!group) {
@@ -366,25 +306,6 @@ function solidPlanes(cv,image,own,strips) {
   return planes
 }
 
-// Count tile centers with an actual boundary across the requested edge.
-// A cropped edge gives no evidence either way.
-function boundary({width,height,data},quad,edge) {
-  const point = squareMap(quad.map((_,i)=>quad[(i+edge)%4]))
-  const index = (u,v) => {
-    const [x,y] = point(u,v).map(Math.round)
-    if (x<0 || x>=width || y<0 || y>=height) return -1
-    return (y*width+x)*4
-  }
-  let hits = 0, seen = 0
-  for (const u of [.5,1.5,2.5]) {
-    const inner=index(u,.28), outer=index(u,-.22)
-    if (inner<0 || outer<0) continue
-    seen++
-    if ([0,1,2].some(k=>Math.abs(data[inner+k]-data[outer+k])>36)) hits++
-  }
-  if (seen>=2) return hits
-}
-
 // When one band is intact but the rest of a face is split by matching
 // colors on the next side, extrapolate the band and verify the missing
 // intersections and the outer silhouette in the image.
@@ -406,61 +327,68 @@ function extendBands(cv,image,strips) {
       // face tends to cut through stickers instead of finding their centers.
       const {uncertain} = read(image,{quad})
       planes.push({quad:upright(quad),score:4-pose.residual*15,
-        weak:uncertain.length>=2,penalty:uncertain.length ? .25 : 0})
+        weak:uncertain.length>=4,penalty:uncertain.length ? .25 : 0})
     }
   }
   return planes
 }
 
-function read(image,{side,quad}) {
-  const {width,height,data} = image
-  const point = squareMap(quad)
-  const uncertain = []
-  const samples = Array.from({length:9},(_,i) => {
-    const channels = [[],[],[]]
-    // Avoid a center logo, the rounded corners, and neighboring faces.
-    const step = i===4 ? .04 : .029
-    const radius = i===4 ? 8 : 6
-    for (let dy=-radius;dy<=radius;dy++) for (let dx=-radius;dx<=radius;dx++) {
-      if (i===4 && (Math.max(Math.abs(dx),Math.abs(dy))<7 ||
-                    Math.min(Math.abs(dx),Math.abs(dy))>4)) continue
-      const [x,y] = point(i%3+.5+dx*step,Math.floor(i/3)+.5+dy*step)
-      if (!(x>=0 && y>=0 && x<=width-1 && y<=height-1)) continue
-      const offset = (Math.round(y)*width+Math.round(x))*4
-      for (let k=0;k<3;k++) channels[k].push(data[offset+k])
+// On re-entry a whole row may still be outside the image. The center
+// and three actual outer boundaries must be visible. If only three tile
+// contours survived, require them to span both axes (see lattices),
+// refine against the seams and verify every remaining in-frame sticker.
+function reacquire(cv,image,fragments) {
+  let best
+  for (let {quad,lens,residual,count} of fragments) {
+    if (count===3) {
+      if (area(quad)<.18*image.height**2 || junctions(image,quad)<3 || !divided(image,quad,true)) continue
+      for (let i=0;i<3;i++) lens=refine(cv,image,lens,['F'])
+      quad = corners.F.map(p=>cameraPoint(lens,p))
     }
-    channels.forEach(a=>a.sort((a,b)=>a-b))
-    const n=channels[0].length, median=channels.map(a=>a[Math.floor(n/2)] ?? 0)
-    const tail=Math.floor(n*(i===4 ? .20 : .10))
-    const [h,s,v] = hsv(median)
-    // A muted warm patch (often a finger or background) is poor evidence
-    // for a saturated red/orange tile, even if the entire patch is covered.
-    const muted = (h<47 || h>335) && !white(h,s,v) && s<.68
-    if (n<40 || v<55 || muted || (white(h,s,v) && v<120) ||
-        channels.some(a=>a[n-1-tail]-a[tail]>76)) uncertain.push(i)
-    return median
-  })
-  return {side,samples,uncertain}
+    if (area(quad)<.12*image.height**2) continue
+    const pose = projection(lens,['F'])
+    if (!pose || pose.neighbors.some(n=>n.dominant || area(n.quad)>.6*area(quad))) continue
+    const view = trackedView(image,{side:'F',quad})
+    // Do not explain a moving layer or a hand as the missing row. At
+    // most one of the in-frame samples can be ambiguous on re-entry.
+    if (!view || view.uncertain.includes(4) || view.uncertain.length>4 ||
+        view.uncertain.length>view.clipped.length+1) continue
+    const edges = [0,1,2,3].map(i=>boundary(image,quad,i)).filter(n=>n!=null)
+    if (edges.length<3 || edges.some(n=>n<2)) continue
+    const outline = silhouette(image,lens)
+    if (outline<1.15) continue
+    if (count===3 && (outline<1.2 || edges.reduce((a,b)=>a+b)<7 ||
+        !view.clipped.length || view.uncertain.length!==view.clipped.length)) continue
+    const score = count*.12+outline-residual*6-view.uncertain.length*.08
+    if (!best || best.score<score) best = {pose,score,view}
+  }
+  if (!best) return {missing:true}
+  const {pose:{orientation,center,size,focal,lens},view} = best
+  return {orientation,center,size,focal,lens,views:[view]}
 }
 
-// A predicted square needs independent pixel evidence. In particular, a
-// single narrow band cannot explain a whole cube unless the larger side
-// its tilt implies also has a real 3x3 pattern in the expected place.
-function supportedView(image,view,paired=false) {
-  const {quad} = view
-  if (!acceptable(quad,image) || junctions(image,quad)<(paired ? 2 : 3) ||
-      !divided(image,quad)) return
-  const extra = read(image,view)
-  if (extra.uncertain.length<=(paired ? 3 : 2)) return extra
+// A thumb can cover the center of the broader face while leaving an
+// adjoining side intact. Require three crossings and three real edges
+// on that broader grid before using it to support the narrow one.
+function coveredNeighbor(image,peers) {
+  for (const side of peers) {
+    const view = trackedView(image,side)
+    if (!view || view.uncertain.length>4 || !view.uncertain.includes(4) ||
+        junctions(image,side.quad)<3) continue
+    const edges = [0,1,2,3].filter(i=>boundary(image,side.quad,i)>=2)
+    if (edges.length>=3) return view
+  }
 }
 
-export function detect(cv,image) {
+const bands = [[0,1,2],[6,7,8],[0,3,6],[2,5,8]]
+
+export function detect(cv,image,focal) {
   const mats = []
   const own = mat => { mats.push(mat); return mat }
   const {width,height} = image
   try {
-    const strips = []
-    const found = stickerPlanes(cv,image,own,strips)
+    const strips = [], partial = [], fragments = []
+    const found = stickerPlanes(cv,image,own,strips,partial)
     // Solved faces with faint seams still need the full color pass. Skip
     // it when strong tile grids already account for every expected side.
     const front = found[0]
@@ -468,6 +396,21 @@ export function detect(cv,image) {
       v!==front && v.strong && adjoining(front.quad,v.quad)?.side===n.side))
     if (!covered && found.length<3) found.push(...solidPlanes(cv,image,own,strips))
     if (!found.some(v=>!v.weak)) found.push(...extendBands(cv,image,strips))
+    if (!found.some(v=>v.strong)) {
+      for (const {found:tiles} of partial) for (const fit of fitTiles(cv,tiles,image,focal)) {
+        const {quad,residual} = fit
+        if (quad.some(([x,y])=>x<0 || y<0 || x>=width || y>=height))
+          fragments.push({...fit,count:tiles.length})
+        if (!acceptable(quad,image) || junctions(image,quad)<3 || !divided(image,quad)) continue
+        const edges=[0,1,2,3].map(k=>boundary(image,quad,k)||0)
+        const visible=edges.reduce((a,b)=>a+b,0)
+        if (visible<8 || edges.includes(0)) continue
+        const {uncertain}=read(image,{quad})
+        if (uncertain.length>3) continue
+        const score=2+.15*tiles.length+visible*.17-residual*30
+        found.push({quad:upright(quad),score,penalty:uncertain.length*.04})
+      }
+    }
     const center = [width/2,height/2]
     const planes = []
     // A fragment with two visible junctions can support an adjacent
@@ -480,7 +423,7 @@ export function detect(cv,image) {
       planes.push({...plane,pos,rank:span*(1-offset*.7+plane.score*.035-(plane.penalty||0))})
     }
     planes.sort((a,b)=>b.rank-a.rank)
-    let best
+    let best, coveredPair
     for (const front of planes) {
       if (front.weak) continue
       const primary = {side:'F',quad:front.quad}
@@ -497,15 +440,21 @@ export function detect(cv,image) {
       groups.push(...adjacent.map(v=>[primary,v]),[primary])
       for (const group of groups) {
         if (group.length <= (best?.views.length || 0)) break
-        const pose = fitPose(cv,group,width,height)
+        const pose = fitPose(cv,group,width,height,focal)
         // Reject background grids at the edge of the camera. Check the
         // center of the whole cube, not each of its visible side faces.
-        if (!pose || pose.center.some(v=>Math.abs(v)>.39)) continue
+        if (!pose || pose.residual>.068 || pose.center.some(v=>Math.abs(v)>.39)) continue
         // A contour only proposes a plane. Sample exclusively on the
         // projected unit squares of one rigid cube, including shared edges.
         if (pose.projected.some(v=>!acceptable(v.quad,image) || !divided(image,v.quad))) continue
         const views = pose.projected.map(view=>read(image,view))
         if (views[0].uncertain.length>4 || views.slice(1).some(v=>v.uncertain.length>3)) continue
+        // A few stickers straddling a corner can imitate a square with
+        // plausible colors. A weak lone grid must account for any large
+        // neighboring plane it predicts, even at the edge of the image.
+        if (views.length===1 && !front.strong && front.score<4.2 && pose.neighbors.some(n=>
+          area(n.quad)>.3*area(front.quad) && junctions(image,n.quad)<2 &&
+          !boundary(image,n.quad,'URDL'.indexOf(n.side)))) continue
         // A row shifted onto another plane can still give a good square
         // fit. Discard a fragment if it projects a whole neighboring face
         // into the background with neither junctions nor an outer edge.
@@ -513,16 +462,55 @@ export function detect(cv,image) {
           acceptable(n.quad,image) && junctions(image,n.quad)<2 &&
           boundary(image,n.quad,'URDL'.indexOf(n.side))===0)) continue
         let support
-        if (views.length===1 && !pose.projected[0].dominant) {
-          support = pose.neighbors.filter(n=>n.dominant).map(n=>supportedView(image,n)).find(Boolean)
-          if (!support) continue
+        if (views.length===1) {
+          // Two similarly large faces seen almost edge-on can line up
+          // as one 3×3 grid shifted a column over the shared edge.
+          // Check both squares before locking on to that interpretation.
+          const [primary] = pose.projected
+          const peers = pose.neighbors.filter(n=>n.dominant ||
+            (area(n.quad)>.68*area(primary.quad) && acceptable(n.quad,image,true)))
+          const outline = silhouette(image,pose.lens)
+          const {uncertain} = views[0]
+          if (peers.length) {
+            support = peers.map(n=>supportedView(image,n)).find(Boolean)
+            // Keep this interpretation in reserve. Prefer a directly
+            // observed face or pair over one with an obscured center.
+            if (!support && !coveredPair && outline>=1.18 && pose.residual<.04 &&
+                !uncertain.includes(4) && junctions(image,primary.quad)>=3) {
+              const covered = coveredNeighbor(image,peers)
+              if (covered) coveredPair = {views,pose,support:covered}
+            }
+            if (!support) continue
+          }
+          // Pale backgrounds can resemble white plastic. In that case
+          // even a perfect grid can have a weak silhouette. Narrow seams
+          // may only show at the four recessed crossings. Require all
+          // twelve perimeter samples as independent evidence.
+          const complete = !support && !uncertain.length && outline<1.16 &&
+            junctions(image,primary.quad)===4 &&
+            [0,1,2,3].every(i=>boundary(image,primary.quad,i)===3)
+          if (outline<(support || complete ? .82 : .94)) continue
+          // With a finger over the center a grid can borrow a row from
+          // another face. On a weak outline, verify the proposed fold
+          // between the planes instead of following a shifted mesh.
+          if (!support && outline<1.2 && uncertain.length>=2) {
+            if (pose.neighbors.some(n=>boundary(image,primary.quad,'URDL'.indexOf(n.side))<2)) continue
+            // Mid-turn a displaced row can align with the two rows on
+            // a different plane. Don't lock on if an outer edge is
+            // missing or an entire band has no usable sticker samples.
+            if (outline<1.06 && (uncertain.includes(4) ||
+                [0,1,2,3].some(i=>boundary(image,primary.quad,i)<2) ||
+                bands.some(row=>row.every(i=>uncertain.includes(i))))) continue
+          }
+          if (!support && !complete && outline<1.16 && !divided(image,primary.quad,false,true)) continue
         }
         best = {views,pose,support}
         break
       }
       if (best?.views.length===3) break
     }
-    if (!best) return {missing:true}
+    best ??= coveredPair
+    if (!best) return reacquire(cv,image,fragments)
 
     // Prefer measured planes. Only after choosing the best measured group
     // can its pose help find a partially covered neighbor. Still require

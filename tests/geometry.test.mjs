@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import Cube from '../vendor/cube.js'
 import cv from '../vendor/opencv.js'
 import {apply, corners, distance, frames, identity, interpolate, multiply, projectPoint, rotate, rotationMatrix, sides} from '../src/geometry.mjs'
-import {adjoining,fitPose} from '../src/pose.mjs'
+import {adjoining,fitPose,projection} from '../src/pose.mjs'
 
 if (!cv.Mat) await new Promise(resolve => { cv.onRuntimeInitialized = resolve })
 
@@ -64,8 +64,19 @@ test('smooth rotations stay rigid across a half turn',() => {
 })
 
 globalThis.Cube = Cube
-const {transition, turnPath} = await import('../src/model.mjs')
+const {layouts,transition,turnPath} = await import('../src/model.mjs')
 const {turn, facePoint, dot} = await import('../src/geometry.mjs')
+
+test('a tracked square-on face keeps its roll whichever axis faces the camera',()=>{
+  const lens = {width:460,height:360,origin:[0,0,3],focal:540}
+  for (const {rotation} of layouts) {
+    const rolled = multiply(rotate(identity[2],.39),rotationMatrix(rotation))
+    const shake = multiply(rotate(identity[0],.05),rolled)
+    const turn = multiply(rotate(identity[1],.42),rolled)
+    assert.ok(distance(projection({...lens,basis:shake}).orientation,rolled)<1e-6)
+    assert.ok(distance(projection({...lens,basis:turn}).orientation,turn)<1e-6)
+  }
+})
 
 test('animated slabs end on Cube.js facelets for all 27 outer and middle-slice turns',() => {
   const before = new Cube().move("R U F' L D2 B R' U R2 B' L F").asString()
@@ -95,4 +106,31 @@ test('hidden two-turn catch-up plays both steps in order',() => {
   const before = new Cube().move("U B' D").asString()
   const after = Cube.fromString(before).move('B R').asString()
   assert.deepEqual(turnPath(before,after).map(s=>s.move),['B','R'])
+})
+
+test('cached facelet permutations match Cube.js for every pair of turns',()=>{
+  const start = new Cube().move("U B' D L2 R U2 F' R2 D")
+  const moves = [...'URFDLBMES'].flatMap(f=>['',"'",'2'].map(s=>f+s))
+  const reference = (cube,move)=>{
+    const next = cube.clone().move(move)
+    const correction = 'MES'.includes(move[0]) ? next.upright() : ''
+    return {next:next.move(correction),correction}
+  }
+  for (const first of moves) {
+    const {next,correction} = reference(start,first)
+    const step = transition(start.asString(),first)
+    assert.equal(step.state,next.asString())
+    assert.equal(step.correction,correction)
+    for (const second of moves) {
+      const expected = reference(next,second)
+      const actual = transition(step.state,second)
+      assert.equal(actual.state,expected.next.asString(),first+' '+second)
+      assert.equal(actual.correction,expected.correction)
+      // An equivalent shorter path is fine, including cancelling turns.
+      const path = turnPath(start.asString(),actual.state)
+      assert.ok(path.length<=2)
+      const end = path.reduce((cube,s)=>reference(cube,s.move).next,start)
+      assert.equal(end.asString(),actual.state,first+' '+second)
+    }
+  }
 })

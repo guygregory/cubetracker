@@ -1,17 +1,22 @@
-import {apply, corners, frames, identity, rotate, multiply, facePoint, projectPoint, sides} from '../src/geometry.mjs'
+import {apply, corners, dot, frames, identity, rotate, multiply, facePoint, projectPoint, sides} from '../src/geometry.mjs'
 
 export const palette = {U:[246,245,242],R:[223,31,21],F:[18,85,214],D:[241,221,23],L:[247,117,11],B:[28,175,81]}
 
 // A pinhole test camera. Painted fixtures use only the given facelets and
 // geometry, not the detector, display drawing code or tracker predictions.
 export function photograph(state,{width=460,height=360,size=170,yaw=0,tilt=0,roll=0,
-  gap=.08,shift=[0,0],focal=width*1.18,basis,colors=palette}={}) {
+  gap=.08,shift=[0,0],offset=[0,0],focal=width*1.18,basis,colors=palette}={}) {
   basis ??= multiply(rotate(identity[2],roll),multiply(rotate(identity[0],tilt),rotate(identity[1],yaw)))
-  const project = p => projectPoint(apply(basis,p),size,focal,width/2+shift[0],height/2+shift[1])
+  // Offset translates the physical cube parallel to the sensor. Shift
+  // moves the principal point, as in a crop of an already captured image.
+  const project = p => {
+    const [x,y,z] = apply(basis,p)
+    return projectPoint([x+offset[0]/size,y-offset[1]/size,z],size,focal,width/2+shift[0],height/2+shift[1])
+  }
   const polygons = []
   const visible = []
   for (const [i,f] of sides.entries()) {
-    if (apply(basis,frames[f][0])[2]*focal<=size*.5) continue
+    if (dot(apply(basis,frames[f][0]),[-offset[0],offset[1],focal])<=size*.5) continue
     visible.push(f)
     polygons.push({color:[16,19,25],points:corners[f].map(project)})
     for (let j=0;j<9;j++) {
@@ -26,7 +31,7 @@ export function photograph(state,{width=460,height=360,size=170,yaw=0,tilt=0,rol
       polygons.push({color:colors[state[9*i+j]],points})
     }
   }
-  return {polygons,basis,visible,width,height,size}
+  return {polygons,basis,visible,width,height,size,project}
 }
 
 export function rasterize(cv,{polygons,width,height},background=[95,87,79]) {

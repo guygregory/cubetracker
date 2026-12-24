@@ -2,10 +2,11 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import Cube from '../vendor/cube.js'
 import {hsv, classify} from '../src/colors.mjs'
+import {rotationMatrix} from '../src/geometry.mjs'
 
 globalThis.Cube = Cube
-const { Tracker, face, project, oriented, valid, pose, faces } = await import('../src/model.mjs')
-const { Session } = await import('../src/session.mjs')
+const { Tracker, face, project, oriented, valid, pose, faces, layouts } = await import('../src/model.mjs')
+const { Session, SteadyViews } = await import('../src/session.mjs')
 const scramble = "R U F' L D2 B R' U R2 B' L F"
 const initial = new Cube().move(scramble)
 const solved = new Cube().asString()
@@ -96,6 +97,29 @@ test('ambiguous changes need one more face and hold the last confirmed state',()
   assert.equal(tracker.state,solved)
   tracker.observe(view(after,pose[ask]))
   assert.equal(tracker.state,after.asString())
+})
+
+test('a tracked face previews the right layer even when the last confirmed roll is upside down',()=>{
+  const session = new Session()
+  for (const f of 'FRBLFUD') session.observe(samples(face(solved,f)))
+  for (const {rotation,mapping} of layouts) for (const side of faces) {
+    const {slot} = mapping[side]
+    const move = 'UD'.includes(slot) ? 'R' : "U'"
+    const state = new Cube().move(move).asString()
+    const grid = face(oriented(state,rotation),side)
+    // The worker retains the axes where the continuous track began.
+    // A different side may now be closest, with a different roll.
+    session.tracker = new Tracker(solved,(rotation+' '+pose[side]+' z2').trim())
+    session.ask = null
+    session.orientation = rotationMatrix(rotation)
+    const frame = session.locate([{side,samples:samples(grid)}])
+    assert.equal(frame.rotation,rotation)
+    const result = session.accept({...frame,tracked:true})
+    assert.ok(result.ask)
+    assert.equal(session.tracker.state,solved)
+    assert.ok(session.tracker.candidates.length>1)
+    assert.equal(session.tracker.view.state,state,rotation+' '+side)
+  }
 })
 
 test('uncertain colors are flagged, and a corrupt scan requests a review',() => {
@@ -191,8 +215,71 @@ test('every layer and camera direction resolves from three simultaneous faces',(
   }
 })
 
-test('a flickering edge does not interrupt scanning but turn evidence settles together',async()=>{
-  const {SteadyViews} = await import('../src/session.mjs')
+test('a moving finger can expose different parts of the same uniquely identified turn',()=>{
+  const source = new Cube().move("U' B'")
+  const session = new Session()
+  for (const rotation of ['', "y2 z'"]) {
+    const seen = oriented(source.asString(),rotation)
+    session.accept(session.locate([...'FRU'].map(side=>({side,samples:samples(face(seen,side))}))))
+  }
+  assert.equal(session.tracker.state,source.asString())
+  const next = source.clone().move("U'").asString()
+  const steady = new SteadyViews()
+  const masks = [[[0],[4,7]],[[3],[4]],[[6],[4,5]]]
+  for (const [i,mask] of masks.entries()) {
+    const frame = session.locate([...'BU'].map((side,j)=>({
+      side,samples:samples(face(next,side)),uncertain:mask[j]
+    })))
+    assert.equal(frame.parts.length,2)
+    assert.equal(frame.consistentState,next)
+    const settled = steady.select(frame,i*100,true)
+    assert.equal(session.tracker.state,source.asString())
+    if (i<2) assert.equal(settled,undefined)
+    else {
+      assert.deepEqual(settled.parts.map(p=>p.bad),mask)
+      assert.equal(settled.parts[1].canonical[4],'?')
+      assert.ok(session.accept(settled).changed)
+    }
+  }
+  assert.equal(session.tracker.state,next)
+})
+
+test('an obscured turning row and adjacent center cannot disambiguate a turn',()=>{
+  const session = new Session()
+  for (const f of 'FRBLFUD') session.observe(samples(face(solved,f)))
+  const next = new Cube().move("U'").asString()
+  const frame = session.locate([
+    {side:'F',samples:samples(face(next,'F')),uncertain:[0,1,2]},
+    {side:'U',samples:samples(face(next,'U')),uncertain:[4]}
+  ])
+  assert.equal(frame.consistentState,undefined)
+  assert.deepEqual(frame.parts.map(p=>p.slot),['F'])
+  assert.deepEqual(session.accept(frame),{uncertain:[0,1,2]})
+  assert.equal(session.tracker.state,solved)
+})
+
+test('inferred stickers confirm sooner but each one still needs two actual readings',()=>{
+  const session = new Session()
+  const steady = new SteadyViews()
+  const state = initial.asString()
+  for (const f of 'FRBLFU') session.observe(samples(face(state,f)))
+  assert.equal(session.count,5)
+  assert.equal(session.inferred.filter(Boolean).length,9)
+  const read = (now,uncertain)=>{
+    const frame = session.locate([{side:'F',samples:samples(face(state,'D')),uncertain}])
+    const settled = steady.select(frame,now,false)
+    if (settled) session.accept(settled)
+    return session.observed.filter(Boolean).length
+  }
+  assert.equal(read(0,[0]),45)
+  assert.equal(read(110,[0]),53)
+  assert.equal(read(145,[]),53)
+  assert.equal(session.live,false)
+  assert.equal(read(250,[]),54)
+  assert.equal(session.tracker.state,state)
+})
+
+test('a flickering edge does not interrupt scanning but turn evidence settles together',()=>{
   const steady = new SteadyViews()
   const frame = s => ({rotation:'',parts:[...'FRU'].map(slot=>({slot,canonical:[slot==='U'?s:slot]}))})
   assert.equal(steady.select(frame('U'),0,false),undefined)
@@ -203,8 +290,7 @@ test('a flickering edge does not interrupt scanning but turn evidence settles to
   assert.equal(steady.select(frame('?'),670,true).parts.length,3)
 })
 
-test('an unconfirmed view cannot rewrite the orientation or the last known edge',async()=>{
-  const {SteadyViews} = await import('../src/session.mjs')
+test('an unconfirmed view cannot rewrite the orientation or the last known edge',()=>{
   const session = new Session()
   session.observe(samples(face(initial.asString(),'F')))
   const proposed = session.locate([{side:'F',samples:samples(face(initial.asString(),'R'))},
@@ -223,7 +309,6 @@ test('an unconfirmed view cannot rewrite the orientation or the last known edge'
 })
 
 test('a lone rotating side during a twist does not roll the whole replica',async()=>{
-  const {SteadyViews} = await import('../src/session.mjs')
   const {identity,multiply,rotate} = await import('../src/geometry.mjs')
   const steady = new SteadyViews()
   const view = (orientation,slots) => ({orientation,parts:[...slots].map(slot=>({slot,canonical:[slot]}))})

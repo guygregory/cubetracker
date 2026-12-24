@@ -182,7 +182,7 @@ export class Session {
       const left = face(this.observed,this.current).filter(c=>!c).length
       return `Show the ${left===1 ? 'last square' : 'remaining '+left+' squares'} on the ${center} face.`
     }
-    if (!this.count) return 'Show one, two or three faces. Keep the layers still.'
+    if (!this.count) return 'Show one, two or three faces. Hold still until the colors appear.'
     if (this.count===5) {
       const last = faces.find(f=>!this.names[f])
       return `Show the ${opposite[this.names[oppositeSlot[last]]]} center with a neighboring face in view.`
@@ -199,6 +199,18 @@ export class Session {
   }
 
   display(rear) { return project(this.stickers,this.rotation,rear) }
+
+  // With every center out of view, optical flow can still carry the last
+  // coordinate frame. Only build a pose and guides, with no scan evidence.
+  continuation(views,basis,rotation) {
+    const layout = positions.find(p=>p.rotation===rotation)
+    if (!layout) return
+    const parts = views.map(({side,uncertain})=>{
+      const {slot,inverse} = layout.mapping[side]
+      return {slot,canonical:inverse.map(i=>uncertain.includes(i) ? '?' : null)}
+    })
+    return {parts,orientation:multiply(basis,layout.matrix),rotation,poseOnly:true}
+  }
 
   // Pose is allowed to change on every camera frame. No saved sticker is
   // changed here. Two known centers determine a unique rigid orientation.
@@ -218,6 +230,14 @@ export class Session {
       const correction = this.review.length && this.correction(compatible)
       if (correction && (!this.scans[correction.slot] || this.deferred?.indices.includes(correction.index)))
         return {...compatible,correction}
+      // An inferred color still needs a camera reading. When every
+      // visible sticker on a face is already forced by the cube rules,
+      // two agreeing observations are enough to confirm those samples.
+      if (this.proof && !this.review.length) for (const part of compatible.parts) {
+        const start = offset(part.slot)
+        part.confirming = !this.scans[part.slot] && part.bad.length<=2 && !part.bad.includes(4) &&
+          part.canonical.every((c,i)=>c==='?' || c===this.proof.stickers[start+i])
+      }
       return compatible
     }
     if (this.proof) for (const frame of candidates) {
@@ -261,6 +281,11 @@ export class Session {
     })
     const sensed = readings.filter(v => !v.bad.includes(4))
     if (!sensed.length) return []
+    const single = sensed.length===1
+    const covered = readings.filter(v=>v.bad.includes(4) &&
+      (!this.live || !single || v.bad.length<=3))
+    const checkTurn = this.live && readings.filter(v=>v.bad.length<=3).length>=2 &&
+      sensed.concat(covered).reduce((n,v)=>n+9-v.bad.length,0)>=14
 
     // Partial faces also have a measured center and a sticker pattern.
     // Ignoring them here can put the re-read on a different side or roll.
@@ -275,6 +300,7 @@ export class Session {
     const next = scanOrder.find(f => !this.names[f])
     const main = sensed[0]
     const candidates = []
+    let resolved, explanations = 0
     for (const position of positions) {
       const {mapping,matrix,rotation} = position
       const slots = {...fixed}
@@ -314,17 +340,31 @@ export class Session {
       }
       // During scanning a shared edge fixes the relative grids even if
       // only one center is clear. The readable tiles constrain placement,
-      // while each masked center stays out of the evidence. During a
-      // layer turn require two centers to establish the body orientation.
-      if (sensed.length>=2 || (!this.tracker && this.count<6)) {
-        for (const view of readings.filter(v=>v.bad.includes(4))) {
+      // while each masked center stays out of the evidence.
+      if (!single || checkTurn || (!this.tracker && this.count<6)) {
+        for (const view of covered) {
           const {slot,inverse} = mapping[view.side]
           parts.push({...view,slot,inverse,name:this.centers[slot],
             canonical:reindex(view.cells,inverse),ordered:reindex(view.samples,inverse)})
         }
       }
-      candidates.push({cost,parts,orientation,rotation})
+      const frame = {cost,parts,orientation,rotation}
+      if (checkTurn) {
+        const possible = this.tracker.visibleStates(parts)
+        explanations += possible.size
+        if (possible.size===1) {
+          const [state] = possible
+          if (single) resolved = {...frame,consistentState:state}
+          else frame.consistentState = state
+        }
+        // One center leaves four possible rolls. Only use a covered
+        // neighbor if both its placement and the turn are unambiguous
+        // across all four. Otherwise keep just the visible center's face.
+        if (single) frame.parts = parts.slice(0,1)
+      }
+      candidates.push(frame)
     }
+    if (resolved && explanations===1) return [resolved]
     return candidates.sort((a,b)=>a.cost-b.cost)
   }
 
@@ -374,8 +414,8 @@ export class Session {
 
   // A rejected reading must not change the reference pose for the next
   // frame or teach the scanner a new relationship between centers.
-  follow({orientation,rotation,parts,conflict,correction}) {
-    if (conflict || correction) return
+  follow({orientation,rotation,parts,conflict,correction,poseOnly}) {
+    if (poseOnly || conflict || correction) return
     this.following = true
     this.orientation = orientation
     this.rotation = rotation
@@ -390,17 +430,23 @@ export class Session {
   }
 
   accept(frame) {
+    if (frame.poseOnly) return {uncertain:[4]}
     const {parts,rotation} = frame
     if (!this.tracker && this.count<6) return this.scan(frame)
     this.follow(frame)
     this.current = parts[0].slot
     if (this.live) {
-      const usable = parts.filter(v=>v.bad.length<=2)
-      if (!usable.length) return {uncertain:parts[0].bad}
+      const usable = parts.filter(v=>v.bad.length<=2 ||
+        (parts.length>1 && v.clipped?.length===3 && v.bad.length===3 && !v.bad.includes(4)))
+      if (!usable.some(v=>!v.bad.includes(4))) return {uncertain:parts[0].bad}
       const joint = parts.length>1 ? {
         grids:new Map(usable.map(v=>[v.slot,v.canonical.join('')])),rotation
       } : null
-      const result = this.tracker.observe(usable[0].cells.join(''),joint)
+      // Optical flow keeps the original axes as the cube rotates. Bring
+      // whichever side is now visible to the front in its measured roll.
+      const trackedRotation = !joint && frame.tracked ?
+        (rotation+' '+pose[usable[0].side]).trim() : undefined
+      const result = this.tracker.observe(usable[0].cells.join(''),joint,trackedRotation)
       this.ask = result.ask
       if (result.recover) {
         this.review = [...scanOrder]
@@ -602,6 +648,7 @@ export class SteadyViews {
 
   clear() {
     this.pending.clear()
+    this.consensus = null
     this.joint = null
   }
 
@@ -618,30 +665,55 @@ export class SteadyViews {
   }
 
   select(frame,now,live) {
+    if (frame.poseOnly) {
+      this.clear()
+      return
+    }
     // Only remember multi-face observations that passed the motion check.
     if (live && frame.parts.length>1) this.joint = {orientation:frame.orientation,at:now}
     const stable = []
+    // A finger moving across the shared edge can expose a different set
+    // of cells every frame. Only shorten that wait when three readings
+    // each identify the same unique position. Submit the latest reading
+    // intact, so no stickers are spliced across different instants.
+    const state = live && frame.consistentState
+    if (!state) this.consensus = null
+    else {
+      if (this.consensus?.state!==state || now-this.consensus.last>220)
+        this.consensus = {state,since:now,matches:0}
+      this.consensus.last = now
+      this.consensus.matches++
+    }
+    const confirmed = this.consensus && this.consensus.matches>=3 && now-this.consensus.since>=145
     const change = frame.correction
     const mode = live ? 'turn' : frame.conflict ? 'conflict' :
       change ? change.index+':'+change.color : 'scan'
+    // Require three agreeing samples before using the shorter interval.
+    // Uncertain patches, reviews and contradictions keep the full delay.
+    const clear = frame.tracked && !change && !frame.conflict &&
+      frame.parts.every(p=>!p.bad.length)
     for (const part of frame.parts) {
       const key = part.slot
       const cells = part.canonical
       const prior = this.pending.get(key)
       if (!prior || now-prior.last>1000 || prior.mode!==mode) {
-        this.pending.set(key,{mode,cells,since:cells.map(()=>now),last:now})
+        this.pending.set(key,{mode,cells,since:cells.map(()=>now),last:now,matches:1})
         continue
       }
+      prior.matches = now-prior.last<=220 && cells.every((c,i)=>c===prior.cells[i]) ? prior.matches+1 : 1
+      const quick = clear && prior.matches>=3 && frame.parts.length>=2
+      const confirming = part.confirming && mode==='scan' && now-prior.last<=380
+      const delay = confirming ? 95 : quick ? (live ? 85 : 180) : (live ? 145 : 270)
       const bad = []
       const canonical = cells.map((color,i)=>{
         if (color!==prior.cells[i]) prior.since[i]=now
-        if (now-prior.since[i]>=(live ? 145 : 270)) return color
+        if (now-prior.since[i]>=delay) return color
         bad.push(i)
         return '?'
       })
       prior.last = now
       prior.cells = cells
-      if (!bad.length) stable.push(part)
+      if (confirmed || !bad.length) stable.push(part)
       // A flickering corner must not restart a steady edge's clock.
       // Never combine different instants during a turn or use a subset
       // of a rejected grid to override a saved face.

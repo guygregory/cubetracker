@@ -12,9 +12,9 @@ function separation(a,b) {
 
 // Damp small fluctuations strongly and follow sustained motion promptly.
 // Use time rather than frame count so slow and fast cameras behave alike.
-function weight(error,dt,change=0) {
+function weight(error,dt,change=0,tracked=false) {
   if (error<=1) return 0
-  const tau = 22+158/(1+(error/5)**2)
+  const tau = tracked ? 12+145/(1+(error/3)**2) : 22+158/(1+(error/5)**2)
   // If the raw samples cross back and forth over the displayed value,
   // their separation is larger than the remaining error. Reduce the gain.
   const gain = clamp(2-change/error,.08,1)
@@ -31,7 +31,7 @@ export class MotionFilter {
     const elapsed = now-this.at
     const change = previous ? separation(sample,previous) : Infinity
     // Require stronger evidence to start moving than to keep moving.
-    const jump = change>1 || (change>.45 && this.step<.16)
+    const jump = sample.tracked ? change>1.6 : change>1 || (change>.45 && this.step<.16)
     if (jump) {
       if (!this.pending || now-this.pending.last>1000 ||
           separation(sample,this.pending.sample)>=Math.min(change,1)) {
@@ -46,15 +46,17 @@ export class MotionFilter {
     this.step = previous ? change : 0
     this.sample = sample
     this.at = now
-    const {orientation,size,focal} = sample
-    if (!this.pose || jump) return this.pose = {orientation,size,focal}
+    const {orientation,size,focal,tracked} = sample
+    if (!this.pose || jump) return this.pose = {orientation,size,focal,tracked}
     const dt = clamp(elapsed,1,130)
     const angle = pose => distance(pose.orientation,orientation)/.013
     const scale = pose => Math.abs(Math.log(size/pose.size))/.0045
+    // Keep subpixel lens noise from forcing a redraw of a steady cube.
+    const focus = focal-this.pose.focal
     this.pose = {
-      orientation:interpolate(this.pose.orientation,orientation,weight(angle(this.pose),dt,angle(previous))),
-      size:this.pose.size+(size-this.pose.size)*weight(scale(this.pose),dt,scale(previous)),
-      focal
+      orientation:interpolate(this.pose.orientation,orientation,weight(angle(this.pose),dt,angle(previous),tracked)),
+      size:this.pose.size+(size-this.pose.size)*weight(scale(this.pose),dt,scale(previous),tracked),
+      focal:this.pose.focal+(Math.abs(focus)<.002 ? 0 : focus*(1-Math.exp(-dt/90))),tracked
     }
     return this.pose
   }
@@ -70,7 +72,7 @@ export class GuideFilter {
     this.lens = null
   }
 
-  update({parts,rotation,correction},lens,now) {
+  update({parts,rotation,correction,tracked},lens,now) {
     const current = new Set(parts.map(v=>v.slot))
     const overlap = parts.some(v=>this.faces.has(v.slot))
     const next = {...lens,basis:multiply(lens.basis,rotationMatrix(rotation))}
@@ -83,9 +85,10 @@ export class GuideFilter {
         error = Math.max(error,Math.hypot(x-u,y-v))
       }
     }
-    const blend = error>18 ? 1 : weight(error/.95,clamp(now-this.at,1,130))
+    const blend = error>18 ? 1 : weight(error/.95,clamp(now-this.at,1,130),0,tracked)
     this.lens = blend===1 ? next : {...next,
       basis:interpolate(prior.basis,next.basis,blend),
+      focal:prior.focal+blend*(next.focal-prior.focal),
       origin:next.origin.map((v,i)=>prior.origin[i]+blend*(v-prior.origin[i]))
     }
     this.at = now

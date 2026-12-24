@@ -72,6 +72,41 @@ test('alternating tilt estimates settle while a sustained change still gets thro
   assert.ok(Math.abs(target.size-pose.size)<.005)
 })
 
+test('confirmed optical motion responds on the next frame while small shakes stay damped',()=>{
+  const motion = new MotionFilter()
+  motion.update(sample(),0)
+  motion.update(sample(),80)
+  const tracked = (a,size)=>({...sample(a,size),tracked:true})
+  for (let i=1;i<=12;i++) {
+    const sign = i%2 ? -1 : 1
+    const pose = motion.update(tracked(.03*sign,.45+.005*sign),80+i*33)
+    assert.ok(distance(identity,pose.orientation)<.011)
+    assert.ok(Math.abs(pose.size-.45)<.002)
+  }
+  const target = tracked(.23,.485)
+  const turned = motion.update(target,509)
+  assert.ok(distance(turned.orientation,target.orientation)<.06)
+  assert.ok(Math.abs(turned.size-target.size)<.01)
+  // Even with a tracked flag, a sudden quarter turn needs confirmation.
+  assert.equal(motion.update(tracked(1.8,.485),542),undefined)
+})
+
+test('lens noise leaves a held pose alone while a sustained focal change settles',()=>{
+  const motion = new MotionFilter()
+  const frame = sample()
+  motion.update(frame,0)
+  const held = motion.update(frame,80)
+  for (let i=1;i<=12;i++) {
+    const next = motion.update({...frame,tracked:true,focal:1.5+.001*Math.sin(i)},80+33*i)
+    assert.equal(next.orientation,held.orientation)
+    assert.equal(next.focal,held.focal)
+    assert.equal(next.size,held.size)
+  }
+  let updated
+  for (let i=1;i<=18;i++) updated = motion.update({...frame,tracked:true,focal:1.8},480+33*i)
+  assert.ok(Math.abs(updated.focal-1.8)<.003)
+})
+
 const face = (slot,bad=false) => ({
   slot,canonical:[...(bad?'?FFFFFFFF':'FFFFFFFFF')]
 })
@@ -93,6 +128,18 @@ test('leading face changes and motion keep the filtered grids joined on the same
     assert.deepEqual(shifted[0].vertices[i*4+3],shifted[1].vertices[i*4])
   }
   assert.equal(guides.update(frame([f]),lens(angled,.35),155).length,1)
+})
+
+test('a refined focal length and depth are smoothed together on a stationary grid',()=>{
+  const guides = new GuideFilter()
+  const kept = {...frame([face('F')]),tracked:true}
+  const prior = lens(identity)
+  const current = {...prior,origin:[0,0,4.06],focal:550}
+  const [initial] = guides.update(kept,prior,0)
+  const [next] = guides.update(kept,current,33)
+  const x = next.vertices[0][0]
+  assert.ok(x<initial.vertices[0][0])
+  assert.ok(x>prior.width/2-current.focal/(2*(current.origin[2]-.5)))
 })
 
 test('warning polygons cover the right stickers in all 24 cube orientations',()=>{

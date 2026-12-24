@@ -161,7 +161,11 @@ try {
     await page.waitForFunction(s => document.querySelector('#replica').getAttribute('aria-label').endsWith(s),expected)
   }
   await page.evaluate(() => window.paint('plain'))
-  await wait('#hint','inside the guide')
+  // The new document starts a fresh OpenCV worker.
+  await page.waitForFunction(()=>document.getElementById('hint').textContent.includes('inside the guide'),
+    null,{timeout:30000})
+  const originalWorker = page.workers().find(w=>w.url().endsWith('/src/vision.js'))
+  assert.ok(originalWorker)
   await page.waitForTimeout(750)
   assert.equal(await page.innerText('#count'),'0')
   assert.equal(await page.isVisible('#marks'),false)
@@ -179,6 +183,7 @@ try {
   await page.selectOption('#camera','Two')
   await page.waitForFunction(() => window.device === 'Two')
   await wait('#hint','Already scanned')
+  assert.ok(page.workers().includes(originalWorker),'a camera switch should keep OpenCV loaded')
   assert.equal(await page.innerText('#count'),'1')
   console.log('PASS glare, camera switch and duplicate face')
   for (const [i,f] of [...'RBL'].entries()) {
@@ -197,6 +202,7 @@ try {
   await page.selectOption('#camera','Broken')
   await page.click('#previous')
   await page.waitForSelector('#screen.active')
+  assert.ok(!page.workers().includes(originalWorker),'failed camera should release the worker')
   assert.equal(await page.evaluate(() => window.device),'Two')
   await page.selectOption('#camera','One')
   await page.waitForFunction(() => window.device === 'One')
@@ -365,6 +371,31 @@ try {
   assert.equal(await page.innerText('#status'),'Live')
   console.log('PASS overlapping three-face scans with a hidden center, distance matching and animated right layer')
 
+  // Follow a face beyond the top of the camera and back. Each step must
+  // reach its actual screen position, including when the center is gone.
+  const slide = async y => {
+    const frame = camera({yaw:-.07,tilt:-.10,offset:[0,y]})
+    await paint(frame)
+    await page.waitForFunction(target=>{
+      const marks = document.querySelector('#marks')
+      if (marks.childElementCount!==9) return false
+      const points = [...marks.children[4].points]
+      return Math.abs(points.reduce((sum,p)=>sum+p.y/4,0)-target)<6
+    },frame.project([0,0,.5])[1]/2)
+  }
+  for (let y=0;y>=-320;y-=32) await slide(y)
+  await wait('#hint','back into view')
+  await checkFace('F')
+  assert.equal(await page.innerText('#status'),'Live')
+  for (let y=-288;y<=0;y+=32) await slide(y)
+  await paint({polygons:[]})
+  await page.waitForSelector('#marks',{state:'hidden'})
+  await paint(camera({basis:corner.basis}))
+  await wait('#caption','3 faces in view')
+  await checkFace('F')
+  assert.equal(await page.innerText('#status'),'Live')
+  console.log('PASS clipped center, return, loss of the entire cube and reacquisition')
+
   await page.evaluate(()=>window.paint())
   await page.click('#restart')
   await page.click('#confirm button[value=reset]')
@@ -450,7 +481,9 @@ try {
   await wait('h1','Live tracking')
   await checkLayout()
   console.log('PASS one disputed edge corrected with the corner hidden, then all six faces confirmed')
-  await page.click('#stop')
+  const activeWorker = page.workers().find(w=>w.url().endsWith('/src/vision.js'))
+  assert.ok(activeWorker)
+  await Promise.all([activeWorker.waitForEvent('close'),page.click('#stop')])
   assert.ok(await page.isVisible('main > .intro'))
   assert.deepEqual(errors,[])
   assert.ok(requests.every(r => r.method() === 'GET' && new URL(r.url()).origin === origin))

@@ -132,6 +132,14 @@ export class Replica {
 
   show(stickers,state,names,pose,rear,animate=true,inferred=[]) {
     const next = pose || demoPose
+    // When the camera filter holds a steady pose, the worker can keep
+    // checking the scene without redrawing every sticker on the main thread.
+    if (!this.frame && !this.queue.length && this.state===state && rear===this.rear &&
+        this.view?.orientation===next.orientation && this.view.size===next.size &&
+        this.view.focal===next.focal && stickers.every((c,i)=>c===this.colors[i]) &&
+        inferred.length===this.inferred.length && inferred.every((c,i)=>c===this.inferred[i])) return
+    this.view = next
+    this.rear = rear
     this.target = rear ? {...next,orientation:multiply(rearTurn,next.orientation)} : next
     if (!animate || !state || !this.state || this.reduced.matches) this.queue = []
     else if (state!==this.state) {
@@ -187,7 +195,7 @@ export class Replica {
     }
     if (!this.queue.length) delete this.canvas.dataset.turn
     const goal = this.queue.reduceRight((m,s)=>multiply(m,s.correction),this.target.orientation)
-    const t = 1-Math.exp(-dt/46)
+    const t = 1-Math.exp(-dt/(this.target.tracked && !step ? 24 : 46))
     const moving = distance(this.body.orientation,goal)>.002 ||
       Math.abs(this.body.size-this.target.size)>.0005
     this.body = {

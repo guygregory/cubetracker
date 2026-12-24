@@ -1,15 +1,4 @@
-import {faces,opposite} from './model.mjs'
-
-// Each row lists the stickers on one physical piece in Cube.js order,
-// looking at each face from outside. A corner may cycle, never reflect.
-const corners = [
-  [8,9,20], [6,18,38], [0,36,47], [2,45,11],
-  [29,26,15], [27,44,24], [33,53,42], [35,17,51]
-]
-const edges = [
-  [5,10], [7,19], [3,37], [1,46], [32,16], [28,25],
-  [30,43], [34,52], [23,12], [21,41], [50,39], [48,14]
-]
+import {cornerFacelets,edgeFacelets,faces,opposite} from './model.mjs'
 
 const names = Object.keys(opposite)
 const bits = Object.fromEntries(names.map((name,i)=>[name,1<<i]))
@@ -47,8 +36,8 @@ function pieceRules(positions) {
   })))
   return {k,positions,pieces,shifts}
 }
-const cornerRules = pieceRules(corners)
-const edgeRules = pieceRules(edges)
+const cornerRules = pieceRules(cornerFacelets)
+const edgeRules = pieceRules(edgeFacelets)
 
 // Match each position to a distinct piece. The occupied subset determines
 // both the next position and how many inversions the next piece introduces.

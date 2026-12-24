@@ -8,12 +8,12 @@ const $ = id => document.getElementById(id)
 const video = document.querySelector('video')
 const preview = $('preview')
 const feed = $('feed')
-const camera = feed.getContext('2d',{alpha:false})
+const camera = feed.getContext('2d',{alpha:false,willReadFrequently:true})
 const canvas = $('replica')
 const replica = new Replica(canvas)
 const sample = document.createElement('canvas')
 sample.height = 360
-const ctx = sample.getContext('2d',{willReadFrequently:true})
+const ctx = sample.getContext('2d',{alpha:false,willReadFrequently:true})
 const demo = ['white','red','blue','yellow','orange','green'].flatMap(c => Array(9).fill(c))
 const initial = $('instruction').textContent
 const checkingHint = 'Hold still to check the dashed square'
@@ -23,7 +23,7 @@ const panels = document.querySelector('.panels')
 let session = new Session()
 let rear = false
 let stream, worker, lastDevice, fallback, nextFrame, ready = false
-let busy = false
+let busy = false, loading = false
 const steady = new SteadyViews()
 const motion = new MotionFilter()
 const guides = new GuideFilter()
@@ -32,6 +32,7 @@ const faceCaption = new StableText()
 let settledHint = ''
 let lastSeen = 0, nextCapture = 0, correctedUntil = 0, accepted = '', rejected = ''
 let cameraPose = null
+let trackingRotation, discardFrame = false, exiting = false
 
 function positionInstructions() {
   // Keep the current step next to the camera even when scrolled to the replica.
@@ -115,6 +116,10 @@ function mark(views) {
 }
 
 function resetReadings() {
+  trackingRotation = undefined
+  discardFrame = !!worker && !ready
+  exiting = false
+  worker?.postMessage(null)
   accepted = rejected = settledHint = ''
   session.check = null
   lastSeen = 0
@@ -127,18 +132,23 @@ function resetReadings() {
   hint()
 }
 
-function receive({views,orientation,size,focal,center,lens,missing}) {
-  const now = performance.now()
+function receive({views,orientation,size,focal,center,lens,missing,tracked,poseOnly,at:now}) {
   const suggest = (text,delay=260) => {
     const message = feedback.update(text,now,delay)
     if (now>=correctedUntil) hint(message)
   }
+  if (!tracked) trackingRotation = undefined
+  const clipped = views?.some(v=>v.clipped?.length)
   const input = !missing && views.map(v=>({...v,samples:v.samples.map(hsv)}))
-  const frame = input && session.locate(input,orientation)
+  let frame = input && !poseOnly && session.locate(input,orientation)
+  if (poseOnly || (clipped && frame?.conflict))
+    frame = session.continuation(views,orientation,trackingRotation)
   if (session.check && (frame?.correction?.index!==session.check.index ||
       frame.correction.color!==session.check.color)) session.check = null
   if (!frame) {
-    if (lastSeen && now-lastSeen<310) return
+    // Clear the last sliver promptly on exit. A brief obstruction over
+    // the middle of the image still gets the usual dropout tolerance.
+    if (lastSeen && now-lastSeen<(exiting ? 100 : 310)) return
     rejected = ''
     steady.clear()
     motion.clear()
@@ -174,7 +184,8 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
     return
   }
   if (session.live && steady.rotatingLayer(frame,now)) return
-  const pose = motion.update({orientation:frame.orientation,size,focal,center},now)
+  frame.tracked = tracked && frame.rotation===trackingRotation && now-lastSeen<300
+  const pose = motion.update({orientation:frame.orientation,size,focal,center,tracked:frame.tracked},now)
   if (!pose) {
     if (!lastSeen || now-lastSeen>400) {
       guides.clear()
@@ -184,11 +195,21 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
     return
   }
   lastSeen = now
-  session.follow(frame)
+  exiting = clipped && frame.poseOnly
   const visible = guides.update(frame,lens,now)
   mark(visible)
+  const edgeHint = 'Bring the cube back into view'
+  if (frame.poseOnly) {
+    steady.clear()
+    cameraPose = pose
+    showCube()
+    suggest(clipped ? edgeHint : 'Uncover a center square')
+    return
+  }
+  session.follow(frame)
+  if (!frame.correction) trackingRotation = frame.rotation
   const blocked = visible.some(v=>v.bad.length)
-  const warning = 'Uncover the marked squares or tilt slightly'
+  const warning = clipped ? edgeHint : 'Uncover the marked squares or tilt slightly'
   const settled = steady.select(frame,now,session.live)
   // A large jump in the center frame can be a middle slice. Apply it
   // together with the validated state to avoid rolling the body first.
@@ -248,17 +269,23 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
 // Mobile browsers can letterbox the native video layer independently
 // of videoWidth/videoHeight. Display the same pixels we give to vision.
 let crop
+// Measuring the panel after every guide update can force a synchronous
+// layout on the camera path. Only remeasure when its size changes.
+new ResizeObserver(()=>{ crop = null }).observe(preview)
 function videoCrop() {
   const w = video.videoWidth, h = video.videoHeight
+  if (crop?.w===w && crop.h===h && crop.ratio===devicePixelRatio) return crop.rect
   const {width,height} = preview.getBoundingClientRect()
-  if (crop?.w===w && crop.h===h && crop.width===width && crop.height===height) return crop.rect
+  if (!width || !height) return
   const scale = Math.max(width/w,height/h)
   const vw = width/scale, vh = height/scale
   video.style.width = w*scale+'px'
   video.style.height = h*scale+'px'
   feed.height = Math.min(960,Math.ceil(vh),Math.max(sample.height,Math.round(height*devicePixelRatio)))
   feed.width = Math.round(feed.height*vw/vh)
-  crop = {w,h,width,height,rect:[(w-vw)/2,(h-vh)/2,vw,vh]}
+  sample.width = Math.round(sample.height*vw/vh)
+  $('marks').setAttribute('viewBox',`0 0 ${sample.width} ${sample.height}`)
+  crop = {w,h,ratio:devicePixelRatio,rect:[(w-vw)/2,(h-vh)/2,vw,vh]}
   return crop.rect
 }
 
@@ -267,38 +294,43 @@ function capture(now) {
   nextFrame = video.requestVideoFrameCallback ?
     video.requestVideoFrameCallback(capture) : requestAnimationFrame(capture)
   if (video.readyState<2 || !video.videoWidth || !video.videoHeight) return
+  // While OpenCV compiles, leave time for the worker and still show
+  // enough preview frames to line up the cube.
+  if (loading && now<nextCapture) return
   const rect = videoCrop()
+  if (!rect) return
   camera.drawImage(video,...rect,0,0,feed.width,feed.height)
+  if (loading) nextCapture = now+100
   // Keep the preview moving independently of a slower vision worker.
   // Sample only the newest frame when the previous one is finished.
   if (!ready || now+3<nextCapture) return
   ready = false
   nextCapture = Math.max(now,nextCapture)+1000/30
-  const [,,vw,vh] = rect
-  const width = Math.round(sample.height*vw/vh)
-  if (sample.width!==width) {
-    sample.width = width
-    $('marks').setAttribute('viewBox',`0 0 ${width} ${sample.height}`)
-  }
-  ctx.drawImage(feed,0,0,width,sample.height)
-  const frame = ctx.getImageData(0,0,width,sample.height)
-  worker.postMessage(frame,[frame.data.buffer])
+  const {width,height} = sample
+  const direct = feed.width===width && feed.height===height
+  if (!direct) ctx.drawImage(feed,0,0,width,height)
+  const frame = (direct ? camera : ctx).getImageData(0,0,width,height)
+  // Use the capture time for motion and stability. A slow first solve
+  // followed by a fast update can otherwise look like a single instant.
+  worker.postMessage({frame,at:now},[frame.data.buffer])
 }
 
-function stop() {
+function stop(switching=false) {
   if (nextFrame!=null) {
     if (video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(nextFrame)
     else cancelAnimationFrame(nextFrame)
     nextFrame = null
   }
-  ready = false
   nextCapture = 0
   camera.clearRect(0,0,feed.width,feed.height)
-  if (worker) {
+  // A camera switch clears the optical reference via resetReadings().
+  // Keep the compiled OpenCV runtime warm until the camera is stopped.
+  if (worker && !switching) {
     worker.onmessage = worker.onerror = null
     worker.terminate()
+    worker = null
+    ready = loading = false
   }
-  worker = null
   stream?.getTracks().forEach(track => track.stop())
   stream = null
   video.pause()
@@ -330,11 +362,36 @@ async function cameras(selected) {
   if (devices.some(d => d.deviceId === choice)) picker.value = choice
 }
 
+function prepareVision() {
+  if (worker) return
+  loading = true
+  hint('Loading local vision… Hold the first face still')
+  worker = new Worker(new URL('./vision.js',import.meta.url))
+  const current = worker
+  const failed = () => current === worker && failure('Could not start local vision. Reload the page or try again.')
+  worker.onerror = failed
+  worker.onmessage = ({data}) => {
+    if (worker !== current) return
+    if (data.error) {
+      console.error(data.error)
+      failed()
+      return
+    }
+    if (data.ready) {
+      loading = false
+      nextCapture = 0
+      hint()
+    } else if (!discardFrame) receive(data)
+    discardFrame = false
+    ready = true
+  }
+}
+
 async function start(device) {
   if (busy) return
   busy = true
   fallback = lastDevice && lastDevice !== device ? lastDevice : ''
-  stop()
+  stop(true)
   $('camera').disabled = $('start').disabled = true
   $('start').querySelector('span').textContent = 'Starting…'
   $('overlay').classList.remove('failed')
@@ -345,9 +402,18 @@ async function start(device) {
       failure('Camera access requires HTTPS or localhost and a supported browser.')
       return
     }
-    stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{
+    // Load vision while the browser opens the selected camera.
+    prepareVision()
+    const current = worker
+    const opened = await navigator.mediaDevices.getUserMedia({ audio:false, video:{
       width:{ideal:1280},height:{ideal:960},...(device && {deviceId:{exact:device}})
     }})
+    // Vision could have failed or the page closed during a permission prompt.
+    if (current!==worker) {
+      opened.getTracks().forEach(track=>track.stop())
+      return
+    }
+    stream = opened
     // Wait for the replacement stream's metadata. A pending load from
     // detaching the previous camera can otherwise abort play() in Chromium.
     await new Promise((resolve,reject) => {
@@ -372,22 +438,6 @@ async function start(device) {
     $('overlay').hidden = true
     $('stop').hidden = false
     refresh()
-    hint('Loading local vision…')
-    worker = new Worker(new URL('./vision.js',import.meta.url))
-    const current = worker
-    const failed = () => current === worker && failure('Could not start local vision. Reload the page or try again.')
-    worker.onerror = failed
-    worker.onmessage = ({data}) => {
-      if (worker !== current) return
-      if (data.error) {
-        console.error(data.error)
-        failed()
-        return
-      }
-      if (data.ready) hint()
-      else receive(data)
-      ready = true
-    }
   } catch (err) {
     failure(err.name === 'NotAllowedError' ?
       'Camera access is blocked. Allow camera access in your browser settings and try again.' :
@@ -400,7 +450,7 @@ async function start(device) {
 
 $('start').onclick = () => start($('camera').value)
 $('previous').onclick = () => start(fallback)
-$('stop').onclick = stop
+$('stop').onclick = () => stop()
 $('camera').onchange = () => {
   if (stream || $('error').textContent) start($('camera').value)
 }
@@ -420,7 +470,7 @@ $('confirm').onclose = () => {
   resetReadings()
   refresh()
 }
-window.addEventListener('pagehide',stop)
+window.addEventListener('pagehide',()=>stop())
 navigator.mediaDevices?.addEventListener?.('devicechange',() => cameras().catch(() => {}))
 cameras().catch(() => {})
 refresh()

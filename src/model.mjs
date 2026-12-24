@@ -6,6 +6,17 @@ export const face = (str, key) => str.slice(9 * faces.indexOf(key), 9 * (1 + fac
 export const centers = str => faces.map(f => face(str, f)[4]).join('')
 export const opposite = { white:'yellow', yellow:'white', blue:'green', green:'blue', red:'orange', orange:'red' }
 
+// Each row lists the stickers on one physical piece in Cube.js order,
+// looking at each face from outside. A corner may cycle, never reflect.
+export const cornerFacelets = [
+  [8,9,20], [6,18,38], [0,36,47], [2,45,11],
+  [29,26,15], [27,44,24], [33,53,42], [35,17,51]
+]
+export const edgeFacelets = [
+  [5,10], [7,19], [3,37], [1,46], [32,16], [28,25],
+  [30,43], [34,52], [23,12], [21,41], [50,39], [48,14]
+]
+
 function parity(perm) {
   let result = 0
   perm.forEach((x, i) => {
@@ -62,30 +73,50 @@ export function project(stickers, rotation, rear = false) {
 }
 
 const moves = [...'URFDLBMES'].flatMap(f => ['', "'", '2'].map(s => f+s))
-function* neighbors(cube) {
-  for (const move of moves) {
-    const next = cube.clone().move(move)
-    // Normalize slice moves so color labels always refer to the same centers.
-    if ('MES'.includes(move[0])) next.move(next.upright())
-    yield next
+// A layer turn always moves the same facelet positions. Ask Cube.js once
+// per move, including its center correction, then use the same mapping
+// for live recognition and for finding the animation path.
+const turns = new Map(moves.map(move=>{
+  const cube = new Cube().move(move)
+  const correction = 'MES'.includes(move[0]) ? cube.upright() : ''
+  cube.move(correction)
+  const source = Array.from({length:54},(_,i)=>i)
+  function place(pieces,permutation,orientation) {
+    for (const [i,target] of pieces.entries()) {
+      const from = pieces[permutation[i]]
+      for (let k=0;k<target.length;k++)
+        source[target[(k+orientation[i])%target.length]] = from[k]
+    }
   }
+  place(cornerFacelets,cube.cp,cube.co)
+  place(edgeFacelets,cube.ep,cube.eo)
+  return [move,{source,correction}]
+}))
+
+function moved(state,move) {
+  const {source} = turns.get(move)
+  let result = ''
+  for (let i=0;i<54;i++) result += state[source[i]]
+  return result
 }
 
-function views(str, f) {
-  return [0,1,2,3].map(i => rotate([...face(str,f)],i).join(''))
-}
-
-function agrees(actual,observed) {
-  for (let i=0;i<9;i++) if (observed[i]!=='?' && observed[i]!==actual[i]) return false
+function agrees(actual,observed,start=0,source) {
+  for (let i=0;i<observed.length;i++) {
+    const index = source ? source[start+i] : start+i
+    if (observed[i]!=='?' && observed[i]!==actual[index]) return false
+  }
   return true
 }
 
-function matches(state, evidence, aligned) {
-  for (const [f, grid] of evidence) {
-    const possible = aligned.has(f) ? [face(state,f)] : views(state,f)
-    if (!possible.some(view => agrees(view,grid))) return false
-  }
-  return true
+// Rotate an unaligned observation once. During a two-turn search, test
+// only these positions before constructing any new 54-sticker strings.
+function matcher(evidence,aligned) {
+  const checks = Array.from(evidence,([f,grid])=>({
+    start:9*faces.indexOf(f),
+    rolls:aligned.has(f) ? [grid] : [0,1,2,3].map(i=>rotate([...grid],i))
+  }))
+  return (state,source)=>checks.every(({start,rolls})=>
+    rolls.some(cells=>agrees(state,cells,start,source)))
 }
 
 function nextFace(states, evidence) {
@@ -120,9 +151,26 @@ export class Tracker {
     return this.preview ?? {state:this.state, rotation:this.rotation}
   }
 
-  observe(grid, joint) {
+  // Evaluate a proposed alignment without changing the tracker. A rotating
+  // cube can expose different stickers in successive frames even when
+  // they all identify the same layer turn. Check pending candidates,
+  // the last confirmed state and every single layer turn from it.
+  visibleStates(parts) {
+    const matches = (state,source)=>parts.every(p=>
+      agrees(state,p.canonical,9*faces.indexOf(p.slot),source))
+    const options = new Set(this.candidates.filter(s=>matches(s)))
+    if (matches(this.state)) options.add(this.state)
+    for (const [move,{source}] of turns)
+      if (matches(this.state,source)) options.add(moved(this.state,move))
+    return options
+  }
+
+  observe(grid, joint, trackedRotation) {
     const f = grid[4]
-    const prior = this.rotation
+    // A tracked single face can have a different roll from our last
+    // confirmed observation. Use it to choose the preview, keeping all
+    // physically possible turns until an independent view resolves them.
+    const prior = trackedRotation ?? this.rotation
     const unchanged = this.state
     // In recovery we ask for a specific up direction. This distinguishes
     // possibilities that look identical under a half roll (e.g. R and L').
@@ -133,8 +181,8 @@ export class Tracker {
         this.aligned.add(side)
       }
     } else if (!this.aligned.has(f)) this.evidence.set(f,grid)
-    const fits = state => matches(state,this.evidence,this.aligned)
-    let possible = this.candidates.filter(fits)
+    const fits = matcher(this.evidence,this.aligned)
+    let possible = this.candidates.filter(s=>fits(s))
     if (!joint && this.requested && possible.length) {
       const aligned = possible.filter(s => agrees(face(s,f),grid))
       if (!aligned.length) return { ask:this.requested }
@@ -143,12 +191,14 @@ export class Tracker {
     }
     if (!possible.length && fits(unchanged)) possible.push(unchanged)
     if (!possible.length) {
-      const one = [...neighbors(Cube.fromString(unchanged))]
-      possible = one.map(c => c.asString()).filter(fits)
+      const one = moves.map(move=>moved(unchanged,move))
+      possible = one.filter(s=>fits(s))
       if (!possible.length) {
         const unique = new Set()
-        for (const c of one) for (const next of neighbors(c)) unique.add(next.asString())
-        possible = [...unique].filter(fits)
+        for (const first of one) for (const move of moves) {
+          if (fits(first,turns.get(move).source)) unique.add(moved(first,move))
+        }
+        possible = [...unique]
       }
     }
 
@@ -217,9 +267,7 @@ export const layouts = rotations.map(rotation => {
 // Recover the actual layer path for an accepted state change. Slice moves
 // also change the center frame. Keep that change for the display animation.
 export function transition(state,move) {
-  const cube = Cube.fromString(state).move(move)
-  const correction = 'MES'.includes(move[0]) ? cube.upright() : ''
-  return {state:cube.move(correction).asString(),move,correction}
+  return {state:moved(state,move),move,correction:turns.get(move).correction}
 }
 export function turnPath(before,after) {
   if (before===after) return []
@@ -230,8 +278,8 @@ export function turnPath(before,after) {
     one.push(first)
   }
   for (const first of one) for (const move of moves) {
-    const second = transition(first.state,move)
-    if (second.state===after) return [first,second]
+    if (agrees(first.state,after,0,turns.get(move).source))
+      return [first,transition(first.state,move)]
   }
   return []
 }

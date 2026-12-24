@@ -7,9 +7,11 @@ export function hsv([r,g,b]) {
   return [(60*h+360)%360, v ? d/v : 0, v]
 }
 
-// Indoor light can tint all the white pieces cream. Keep the warm
-// extension narrow enough to exclude skin tones and saturated yellow.
-export const white = (h,s,v) => s<.28 || (v>=130 && h>=28 && h<58 && s<.46)
+// Indoor light can tint white plastic cream, while faces in shade pick
+// up a cool cast. Keep both ranges clear of saturated yellow and blue.
+export const white = (h,s,v) => s<.28 ||
+  (v>=130 && h>=28 && h<58 && s<.46) ||
+  (v>=120 && h>=185 && h<=235 && s<.45)
 
 // Fluorescent yellow plastic can look lime on a phone. Split yellow
 // and green halfway between their nominal hues (60 and 120 degrees).
@@ -17,8 +19,10 @@ export const yellowLimit = 90
 
 export function label([h,s,v]) {
   if (white(h,s,v)) return 'white'
-  if (h < 14 || h > 315) return 'red'
-  if (h < 40) return 'orange'
+  // In a shadow the phone tends to lose green before red. Orange moves
+  // toward red and yellow toward orange. Shift both cuts in dim patches.
+  if (h < (v<180 ? 8 : 10) || h > 315) return 'red'
+  if (h < (v<135 ? 32 : 40)) return 'orange'
   if (h < yellowLimit) return 'yellow'
   if (h < 175) return 'green'
   return 'blue'
