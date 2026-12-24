@@ -24,6 +24,7 @@ const steady = new SteadyViews()
 const motion = new MotionFilter()
 const guides = new GuideFilter()
 const feedback = new StableText()
+const faceCaption = new StableText()
 let settledHint = ''
 let lastSeen = 0, nextCapture = 0, accepted = ''
 let cameraPose = null
@@ -76,7 +77,12 @@ function hint(text='') {
 }
 
 function caption(count) {
-  const text = stream && count && !rear ? count+(count===1 ? ' face in view' : ' faces in view') :
+  // Let the outlines follow motion without narrating every glimpse of a
+  // narrow edge. Acquisition and loss were already checked by receive().
+  const current = count ? count+(count===1 ? ' face in view' : ' faces in view') : ''
+  if (!current || !faceCaption.value) faceCaption.reset(current)
+  const visible = faceCaption.update(current,performance.now(),200)
+  const text = stream && visible && !rear ? visible :
     !session.count ? 'Waiting for first face' : rear ? 'Opposite the camera' : 'Facing the camera'
   setText('caption',text)
 }

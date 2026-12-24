@@ -281,6 +281,7 @@ try {
   // No single camera frame contains all nine clear squares of this face.
   await cover(4)
   await wait('#count','2')
+  await wait('#caption','3 faces in view')
   assert.equal(await page.locator('#marks polygon').count(),27)
   assert.ok(await page.locator('#marks polygon.bad').count()>0)
   await cover(1)
@@ -290,6 +291,7 @@ try {
   await wait('h1','Live tracking')
   await paint(camera({}))
   await checkFace('F')
+  await wait('#caption','1 face in view')
   // Measure the painted silhouette in the replica canvas. Require its size
   // to follow the camera even when the sticker colors never change.
   const width = async () => page.locator('canvas').evaluate(el=>{
