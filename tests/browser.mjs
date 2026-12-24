@@ -41,7 +41,9 @@ try {
   assert.ok(await page.evaluate(() => document.querySelector('video').srcObject === null))
   await context.grantPermissions(['camera'],{origin})
   await page.click('#start')
-  await page.waitForFunction(() => document.getElementById('hint').textContent.includes('inside the guide'))
+  // Include the first compilation of OpenCV on a cold browser.
+  await page.waitForFunction(() => document.getElementById('hint').textContent.includes('inside the guide'),
+    null,{timeout:30000})
   assert.ok(await page.evaluate(() => {
     const video = document.querySelector('video')
     return video.videoWidth > 0 && video.srcObject.getVideoTracks()[0].readyState === 'live'
@@ -61,7 +63,7 @@ try {
     const color = {U:'#f5f5f2',R:'#de1e14',F:'#1255d6',D:'#f1dd17',L:'#f7740b',B:'#1caf51'}
     window.paintScene = polygons => {
       ctx.fillStyle = '#67584c'
-      ctx.fillRect(0,0,960,720)
+      ctx.fillRect(0,0,canvas.width,canvas.height)
       for (const {color,points} of polygons) {
         ctx.fillStyle = 'rgb('+color.join(',')+')'
         ctx.beginPath()
@@ -128,11 +130,15 @@ try {
       ctx.restore()
     }
     window.paint()
-    const devices = ['One','Two','Broken'].map(label => ({kind:'videoinput',label,deviceId:label}))
+    const devices = ['One','Two','Broken','Portrait'].map(label => ({kind:'videoinput',label,deviceId:label}))
     navigator.mediaDevices.enumerateDevices = async () => devices
     navigator.mediaDevices.getUserMedia = async ({video}) => {
       const id = video.deviceId.exact
       if (id === 'Broken') throw new DOMException('Unavailable','NotReadableError')
+      if (id === 'Portrait') {
+        canvas.width = 720
+        canvas.height = 960
+      }
       const stream = canvas.captureStream(15)
       const interval = setInterval(() => ctx.fillRect(0,0,1,1),80)
       stream.oninactive = () => clearInterval(interval)
@@ -164,6 +170,12 @@ try {
   assert.equal(await page.innerText('#count'),'0')
   await show('F')
   await wait('#count','1')
+  assert.ok(await page.isVisible('#inferred'))
+  assert.equal(await page.innerText('#inferred'),'1 inferred')
+  await page.click('#rear')
+  const rear = await page.locator('canvas').getAttribute('aria-label')
+  assert.equal(rear.split('Facing you: ')[1].split(', ')[4],'green')
+  await page.click('#front')
   await page.selectOption('#camera','Two')
   await page.waitForFunction(() => window.device === 'Two')
   await wait('#hint','Already scanned')
@@ -177,8 +189,10 @@ try {
   await wait('#instruction','Tilt the top')
   await show('U')
   await wait('#count','5')
+  assert.ok(await page.isVisible('#inferred'))
   await show('D')
   await wait('h1','Live tracking')
+  assert.equal(await page.isVisible('#inferred'),false)
   await checkFace('D')
   await page.selectOption('#camera','Broken')
   await page.click('#previous')
@@ -286,7 +300,11 @@ try {
   assert.ok(await page.locator('#marks polygon.bad').count()>0)
   await cover(1)
   await wait('#count','3')
+  assert.equal(await page.innerText('#inferred'),'6 inferred')
   assert.equal(await page.locator('#marks polygon').count(),27)
+  // Three 4×4 meshes share three four-point edges and a common corner.
+  assert.equal(await page.locator('#marks polygon').evaluateAll(polys=>
+    new Set(polys.flatMap(p=>p.getAttribute('points').split(' '))).size),37)
   await paint(camera({basis:multiply(corner.basis,rotationMatrix("y2 z'"))}))
   await wait('h1','Live tracking')
   await paint(camera({}))
@@ -346,6 +364,38 @@ try {
   await checkFace('F')
   assert.equal(await page.innerText('#status'),'Live')
   console.log('PASS overlapping three-face scans with a hidden center, distance matching and animated right layer')
+
+  await page.evaluate(()=>window.paint())
+  await page.click('#restart')
+  await page.click('#confirm button[value=reset]')
+  await page.selectOption('#camera','Portrait')
+  await page.waitForFunction(()=>document.querySelector('video').videoHeight===960)
+  const portrait = {width:720,height:960,size:270,shift:[44,-20]}
+  const blue = photograph(new Cube().asString(),portrait)
+  await paint(blue)
+  await wait('#count','1')
+  const screen = await page.locator('#preview').boundingBox()
+  const video = await page.locator('video').boundingBox()
+  assert.ok(Math.abs(video.width-screen.width)<.1)
+  assert.ok(Math.abs(video.width/video.height-.75)<.001)
+  for (const flip of [false,true]) {
+    await page.locator('#flip').setChecked(flip)
+    const [x,y] = blue.polygons[0].points[0]
+    const tile = await page.locator('#marks polygon').first().boundingBox()
+    const projectedX = video.x+video.width*(flip ? 1-x/720 : x/720)
+    assert.ok(Math.abs(projectedX-tile.x-(flip ? tile.width : 0))<4)
+    assert.ok(Math.abs(video.y+video.height*y/960-tile.y)<4)
+  }
+  const held = await page.locator('canvas').getAttribute('aria-label')
+  await paint(camera(portrait))
+  await wait('h1','Recheck scan')
+  await wait('#hint','Tilt to include')
+  assert.equal(await page.locator('canvas').getAttribute('aria-label'),held)
+  await paint(camera({...portrait,yaw:-.64,shift:[0,0]}))
+  await wait('#count','2')
+  await checkFace('F')
+  await wait('h1','Scan your cube')
+  console.log('PASS portrait crop, mirrored grid, inferred centers and verified replacement of an incorrect solid face')
   await page.click('#stop')
   assert.ok(await page.isVisible('main > .intro'))
   assert.deepEqual(errors,[])

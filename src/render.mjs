@@ -34,7 +34,7 @@ function rounded(ctx,map,x,y,w,h,r) {
 // A moving cube is split into three convex slabs perpendicular to the
 // turn axis. Their depth order never changes during the twist. The dark
 // internal surfaces become visible through the opened corners.
-export function draw(canvas,stickers,pose=demoPose,twist=null) {
+export function draw(canvas,stickers,pose=demoPose,twist=null,inferred=[]) {
   const ctx = canvas.getContext('2d')
   const {width,height} = canvas
   const size = height*pose.size, focal = height*pose.focal
@@ -96,6 +96,15 @@ export function draw(canvas,stickers,pose=demoPose,twist=null) {
           ctx.fillStyle = 'rgba(21,20,46,'+shade+')'
           ctx.fill()
         }
+        if (inferred[index*9+y*3+x]) {
+          rounded(ctx,map,x+.65,y+.65,.19,.19,.095)
+          ctx.strokeStyle = '#1c2b44'
+          ctx.lineWidth = Math.max(2,size*.027)
+          ctx.stroke()
+          ctx.lineWidth *= .52
+          ctx.strokeStyle = '#fff'
+          ctx.stroke()
+        }
       }
     }
   }
@@ -121,7 +130,7 @@ export class Replica {
     this.resize.observe(canvas)
   }
 
-  show(stickers,state,names,pose,rear,animate=true) {
+  show(stickers,state,names,pose,rear,animate=true,inferred=[]) {
     const next = pose || demoPose
     this.target = rear ? {...next,orientation:multiply(rearTurn,next.orientation)} : next
     if (!animate || !state || !this.state || this.reduced.matches) this.queue = []
@@ -136,6 +145,7 @@ export class Replica {
     }
     this.state = state
     this.colors = stickers
+    this.inferred = inferred
     if (!animate || this.reduced.matches || !this.started) this.body = this.target
     this.started = !!pose
     if (!this.frame) this.tick(performance.now())
@@ -153,7 +163,7 @@ export class Replica {
     }
     const active = this.queue[0]
     const twist = active && {...active,angle:active.angle*(active.progress || 0)}
-    draw(canvas,active?.colors || this.colors,this.body,twist)
+    draw(canvas,active?.colors || this.colors,this.body,twist,this.inferred)
   }
 
   tick(now) {

@@ -107,11 +107,12 @@ test('uncertain colors are flagged, and a corrupt scan requests a review',() => 
   }
   assert.ok(session.review.length)
   assert.equal(session.live,false)
+  assert.ok(session.count<6)
+  for (const f of [...session.review]) session.observe(samples(face(initial.asString(),f)))
+  assert.equal(session.tracker.state,initial.asString())
   const readings = samples('URFDLBURF')
   readings[2] = [286,1,222]
   assert.deepEqual(classify(readings,session.refs).uncertain,[2])
-  for (const f of [...session.review]) session.observe(samples(face(initial.asString(),f)))
-  assert.equal(session.tracker.state,initial.asString())
 })
 
 test('mirroring changes the scan direction cue without changing the cube',() => {

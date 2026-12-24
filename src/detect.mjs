@@ -195,24 +195,45 @@ function divided({width,height,data},q) {
     if (x<0 || y<0 || x>width-1 || y>height-1) return -1
     return (Math.round(y)*width+Math.round(x))*4
   }
+  function split(vertical,line,t) {
+    const at = u=>vertical ? sample(u,t) : sample(t,u)
+    const left = at(line-.28), right = at(line+.28)
+    if (left<0 || right<0) return false
+    let contrast = 0
+    for (let k=0;k<3;k++) contrast = Math.max(contrast,Math.abs(data[left+k]-data[right+k]))
+    if (contrast>=30) return true
+    for (let s=-3;s<=3;s++) {
+      const i=at(line+s*.05)
+      if (i<0) continue
+      for (let k=0;k<3;k++) if (Math.min(data[left+k],data[right+k])-data[i+k]>=16) return true
+    }
+    return false
+  }
+  // Two columns have a real seam at one half, exactly where a 3x3
+  // should have tile interiors. Follow that valley across both outer
+  // rows, away from rounded corners and any logo on the center tile.
+  function middleSeam(vertical,t) {
+    const value = u=>{
+      const i = vertical ? sample(u,t) : sample(t,u)
+      return i<0 ? 0 : Math.max(data[i],data[i+1],data[i+2])
+    }
+    const light = Math.min(value(1.18),value(1.82))
+    for (let i=-5;i<=5;i++) {
+      if (light-value(1.5+i*.04)>Math.max(16,light*.22)) return true
+    }
+    return false
+  }
   for (const vertical of [true,false]) for (const line of [1,2]) {
     let hits = 0
-    for (const t of [.5,1,2,1.5,2.5,.94,1.94,1.06,2.06]) {
-      const at = u=>vertical ? sample(u,t) : sample(t,u)
-      const left = at(line-.28), right = at(line+.28)
-      if (left<0 || right<0) continue
-      let contrast = 0
-      for (let k=0;k<3;k++) contrast = Math.max(contrast,Math.abs(data[left+k]-data[right+k]))
-      if (contrast<30) {
-        for (let s=-3;s<=3;s++) {
-          const i=at(line+s*.05)
-          if (i<0) continue
-          for (let k=0;k<3;k++) contrast = Math.max(contrast,Math.min(data[left+k],data[right+k])-data[i+k])
-        }
-      }
-      if (contrast>=16 && ++hits>=2) break
+    for (const t of [.5,1.5,2.5]) if (split(vertical,line,t)) hits++
+    // Several samples of one recess count as just one intersection.
+    if (hits<2) for (const t of [1,2]) {
+      if ([0,-.06,.06].some(d=>split(vertical,line,t+d))) hits++
     }
     if (hits<2) return false
+  }
+  for (const vertical of [true,false]) {
+    if ([.4,.6,2.4,2.6].every(t=>middleSeam(vertical,t))) return false
   }
   return true
 }
@@ -284,6 +305,25 @@ function solidPlanes(cv,image,own,strips) {
   return planes
 }
 
+// Count tile centers with an actual boundary across the requested edge.
+// A cropped edge gives no evidence either way.
+function boundary({width,height,data},quad,edge) {
+  const point = squareMap(quad.map((_,i)=>quad[(i+edge)%4]))
+  const index = (u,v) => {
+    const [x,y] = point(u,v).map(Math.round)
+    if (x<0 || x>=width || y<0 || y>=height) return -1
+    return (y*width+x)*4
+  }
+  let hits = 0, seen = 0
+  for (const u of [.5,1.5,2.5]) {
+    const inner=index(u,.28), outer=index(u,-.22)
+    if (inner<0 || outer<0) continue
+    seen++
+    if ([0,1,2].some(k=>Math.abs(data[inner+k]-data[outer+k])>36)) hits++
+  }
+  if (seen>=2) return hits
+}
+
 // When one band is intact but the rest of a face is split by matching
 // colors on the next side, extrapolate the band and verify the missing
 // intersections and the outer silhouette in the image.
@@ -300,17 +340,7 @@ function extendBands(cv,image,strips) {
     if (!acceptable(quad,image) || junctions(image,quad)<3 || !divided(image,quad)) continue
     const pose = fitPose(cv,[{side:'F',quad}],image.width,image.height)
     if (!pose || pose.residual>.075) continue
-    const point = squareMap(quad)
-    let edges = 0
-    const index = (u,v) => {
-      const [x,y] = point(u,v)
-      return (Math.round(y)*image.width+Math.round(x))*4
-    }
-    for (const u of [.5,1.5,2.5]) {
-      const inner=index(u,2.72), outer=index(u,3.22)
-      if ([0,1,2].some(k=>Math.abs(image.data[inner+k]-image.data[outer+k])>36)) edges++
-    }
-    if (edges>=2) {
+    if (boundary(image,quad,2)>=2) {
       // Both directions can have an edge. Extending onto a neighboring
       // face tends to cut through stickers instead of finding their centers.
       const {uncertain} = read(image,{quad})
@@ -324,7 +354,6 @@ function extendBands(cv,image,strips) {
 function read(image,{side,quad}) {
   const {width,height,data} = image
   const point = squareMap(quad)
-  const vertices = Array.from({length:16},(_,i) => point(i%4,Math.floor(i/4)).map(Math.round))
   const uncertain = []
   const samples = Array.from({length:9},(_,i) => {
     const channels = [[],[],[]]
@@ -346,11 +375,22 @@ function read(image,{side,quad}) {
     // A muted warm patch (often a finger or background) is poor evidence
     // for a saturated red/orange tile, even if the entire patch is covered.
     const muted = (h<47 || h>335) && !white(h,s,v) && s<.68
-    if (n<40 || v<55 || muted ||
+    if (n<40 || v<55 || muted || (white(h,s,v) && v<120) ||
         channels.some(a=>a[n-1-tail]-a[tail]>76)) uncertain.push(i)
     return median
   })
-  return {side,samples,uncertain,vertices}
+  return {side,samples,uncertain}
+}
+
+// A predicted square needs independent pixel evidence. In particular, a
+// single narrow band cannot explain a whole cube unless the larger side
+// its tilt implies also has a real 3x3 pattern in the expected place.
+function neighborView(image,neighbor,measured) {
+  const {quad} = neighbor
+  if (!acceptable(quad,image) || junctions(image,quad)<(measured>1 ? 2 : 3) ||
+      !divided(image,quad)) return
+  const extra = read(image,neighbor)
+  if (extra.uncertain.length<=(measured>1 ? 3 : 2)) return extra
 }
 
 export function detect(cv,image) {
@@ -400,9 +440,23 @@ export function detect(cv,image) {
         // Reject background grids at the edge of the camera. Check the
         // center of the whole cube, not each of its visible side faces.
         if (!pose || pose.center.some(v=>Math.abs(v)>.39)) continue
-        const views = group.map(view=>read(image,view))
+        // A contour only proposes a plane. Sample exclusively on the
+        // projected unit squares of one rigid cube, including shared edges.
+        if (pose.projected.some(v=>!acceptable(v.quad,image) || !divided(image,v.quad))) continue
+        const views = pose.projected.map(view=>read(image,view))
         if (views[0].uncertain.length>4 || views.slice(1).some(v=>v.uncertain.length>3)) continue
-        best = {views,pose}
+        // A row shifted onto another plane can still give a good square
+        // fit. Discard a fragment if it projects a whole neighboring face
+        // into the background with neither junctions nor an outer edge.
+        if (views.length===1 && views[0].uncertain.length && pose.neighbors.some(n=>
+          acceptable(n.quad,image) && junctions(image,n.quad)<2 &&
+          boundary(image,n.quad,'URDL'.indexOf(n.side))===0)) continue
+        let support
+        if (views.length===1 && !pose.projected[0].dominant) {
+          support = pose.neighbors.filter(n=>n.dominant).map(n=>neighborView(image,n,1)).find(Boolean)
+          if (!support) continue
+        }
+        best = {views,pose,support}
         break
       }
       if (best?.views.length===3) break
@@ -412,15 +466,15 @@ export function detect(cv,image) {
     // Prefer measured planes. Only after choosing the best measured group
     // can its pose help find a partially covered neighbor. Still require
     // visible grid intersections, and sample only actual camera pixels.
-    const {views,pose} = best
-    const minimum = views.length>1 ? 2 : 3
+    const {views,pose,support} = best
+    const measured = views.length
+    if (support) views.push(support)
     for (const neighbor of pose.neighbors) {
-      if (views.length===3 || !acceptable(neighbor.quad,image)) continue
-      if (junctions(image,neighbor.quad)<minimum) continue
-      const extra = read(image,neighbor)
-      if (extra.uncertain.length<=3) views.push(extra)
+      if (views.length===3 || neighbor.side===support?.side) continue
+      const extra = neighborView(image,neighbor,measured)
+      if (extra) views.push(extra)
     }
-    return {views,orientation:pose.orientation,size:pose.size,focal:pose.focal,center:pose.center}
+    return {views,orientation:pose.orientation,size:pose.size,focal:pose.focal,center:pose.center,lens:pose.lens}
   } finally {
     for (const mat of mats) mat.delete()
   }

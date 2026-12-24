@@ -71,3 +71,9 @@ export function projectPoint([x,y,z],size,focal,cx=0,cy=0) {
   const k = size/(1-z*size/focal)
   return [cx+k*x,cy-k*y]
 }
+
+// The detector and the overlay must use the same off-center camera.
+export function cameraPoint({basis,origin:[x,y,z],focal,width,height},point) {
+  const [a,b,c] = apply(basis,point)
+  return projectPoint([a+x,b+y,c],focal/z,focal,width/2,height/2)
+}

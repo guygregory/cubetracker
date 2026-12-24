@@ -1,4 +1,4 @@
-import {apply, clamp, corners, cross, frames, identity, interpolate, multiply, projectPoint, rotate, transpose, unit} from './geometry.mjs'
+import {apply, cameraPoint, clamp, corners, cross, frames, identity, interpolate, multiply, rotate, transpose, unit} from './geometry.mjs'
 
 // Match edges in reverse winding. For example the front face's right edge
 // runs down and the right face's left edge runs up. Reindex the neighbor so
@@ -44,10 +44,8 @@ export function fitPose(cv,views,width,height) {
     const basis = [0,1,2].map(i => [m[i],-m[3+i],-m[6+i]])
     const size = focal/z
     if (!(size > height*.11 && size < height*1.25)) return
-    const project = p => {
-      const [a,b,c] = apply(basis,p)
-      return projectPoint([a+x,b-y,c],size,focal,width/2,height/2)
-    }
+    const lens = {basis,origin:[x,-y,z],width,height,focal}
+    const project = p => cameraPoint(lens,p)
     const projections = world.map(project)
     const error = Math.max(...pixels.map((p,i) => dist(p,projections[i])))/size
     if (!(error < .14)) return
@@ -69,11 +67,15 @@ export function fitPose(cv,views,width,height) {
       const t = clamp((tilt-Math.min(.095,.35/depth))/.14,0,1)
       orientation = interpolate(roll,orientation,t*t*(3-2*t))
     }
+    const facing = side => apply(orientation,frames[side][0])[2]
+    const widest = Math.max(...orientation.map(axis=>Math.abs(axis[2])))
+    const surface = side => ({side,quad:corners[side].map(project),dominant:facing(side)+.055>=widest})
+    const projected = views.map(v=>surface(v.side))
     const neighbors = neighbor.filter(side => !views.some(v=>v.side===side) &&
-      apply(orientation,frames[side][0])[2] > .5/depth+.15)
-      .map(side=>({side,quad:corners[side].map(project)}))
+      facing(side) > .5/depth+.15).map(surface)
     const center = project([0,0,0]).map((p,i)=>(p-(i?height:width)/2)/height)
-    return {orientation, center, size:focal/depth/height, focal:focal/height, residual:error, neighbors}
+    return {orientation,center,size:focal/depth/height,focal:focal/height,
+      residual:error,neighbors,projected,lens}
   } catch {
     // A degenerate contour can make the solver reject its input. It must
     // not stop the camera or affect the last confirmed cube.

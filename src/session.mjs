@@ -1,11 +1,14 @@
 import {faces, scanOrder, pose, project, opposite, top, valid, layouts, Tracker, face, rotate} from './model.mjs'
 import {identity, apply, distance, dot, frames, multiply, rotate as axisRotation, rotationMatrix} from './geometry.mjs'
 import {label, classify} from './colors.mjs'
+import {inferCube} from './rules.mjs'
 
 const positions = layouts.map(l => ({...l,matrix:rotationMatrix(l.rotation)}))
 const oppositeSlot = {F:'B',B:'F',R:'L',L:'R',U:'D',D:'U'}
 const reindex = (grid,indices) => indices.map(i=>grid[i])
 const readable = part => !part.bad.length
+const offset = f => 9*faces.indexOf(f)
+const labels = samples => samples.map(s=>s && label(s))
 
 // A square-on face seen without an adjoining edge has four possible rolls.
 // Only accept a correction if there is exactly one legal 54-sticker result.
@@ -41,24 +44,76 @@ export class Session {
     this.orientation = identity
     this.review = []
     this.pending = {}
-    this.partial = {}
+    this.samples = Array(54).fill(null)
+    this.observed = Array(54).fill(null)
+    this.placements = new Map()
+    this.recheckNames = {}
     this.isolated = new Set()
+    this.joined = new Set()
     this.tracker = null
     this.ask = null
   }
 
   get count() { return Object.keys(this.scans).length }
+  get hasScan() { return !!this.proof }
   get live() { return !!this.tracker && !this.review.length }
   get refs() { return Object.fromEntries(Object.entries(this.scans).map(([f,s]) => [f,s[4]])) }
   get stickers() {
     if (this.tracker) return [...this.tracker.view.state].map(f => this.names[f])
-    return faces.flatMap(f=>this.scans[f]?.map(label) ||
-      this.partial[f]?.samples.map(s=>s ? label(s) : 'blank') || Array(9).fill('blank'))
+    return this.proof?.stickers || Array(54).fill('blank')
+  }
+  get inferred() {
+    if (this.tracker || !this.proof) return []
+    return this.proof.stickers.map((c,i)=>c!=='blank' && !this.observed[i])
+  }
+  get centers() { return this.proof?.centers || this.names }
+
+  // Stage every visible plane together. A prediction is never a sample,
+  // and even a clear reading cannot overwrite a scanned face in passing.
+  stage(parts,base=this.samples) {
+    const next = base.slice()
+    for (const part of parts) {
+      const start = offset(part.slot)
+      const replace = this.review.includes(part.slot) && readable(part)
+      for (let i=0;i<9;i++) {
+        const c = part.canonical[i]
+        if (c==='?') continue
+        if (next[start+i] && !replace) {
+          if (label(next[start+i])!==c) return
+          continue
+        }
+        next[start+i] = part.ordered[i]
+      }
+    }
+    return next
+  }
+
+  // A lone face can have several possible locations and rolls. Rank by
+  // camera continuity, then discard placements with no legal completion.
+  fits(parts) {
+    if (!this.proof && parts.length===1) return true
+    const key = parts.map(p=>p.slot+p.canonical.join('/')).join('|')
+    if (this.placements.has(key)) return this.placements.get(key)
+    let ok = true
+    if (this.proof && !this.review.length) {
+      ok = parts.every(p=>p.canonical.every((c,i)=>c==='?' || this.proof.allows(offset(p.slot)+i,c)))
+    }
+    if (ok) {
+      const staged = this.stage(parts)
+      ok = !!staged && !!inferCube(labels(staged),true)
+    }
+    if (this.placements.size>=64) this.placements.clear()
+    this.placements.set(key,ok)
+    return ok
   }
 
   instruction(mirrored) {
     if (this.review.length) {
       const f = this.review[0]
+      if (!this.tracker && this.count<6) {
+        const name = this.names[f] || this.recheckNames[f]
+        return `Show the ${name} center again with a neighboring face.`
+      }
       return `Show the ${this.names[f]} center with ${this.names[top[f]]} on top. Hold all layers still.`
     }
     if (this.ask) return `Show the ${this.names[this.ask]} center with ${this.names[top[this.ask]]} on top to check the last turn.`
@@ -74,8 +129,8 @@ export class Session {
       const direction = mirrored ? 'right' : 'left'
       return `Move the ${this.names[this.current]} center ${direction} in the preview. Keep the same face on top.`
     }
-    const known = faces.find(f => !this.names[f] && this.names[oppositeSlot[f]])
-    return known ? `Turn the cube to show the ${opposite[this.names[oppositeSlot[known]]]} center and a neighbor.`
+    const known = faces.find(f => !this.names[f] && this.centers[f])
+    return known ? `Turn the cube to show the ${this.centers[known]} center and a neighbor.`
       : 'Turn the whole cube to show a new center next to a scanned face.'
   }
 
@@ -84,6 +139,18 @@ export class Session {
   // Pose is allowed to change on every camera frame. No saved sticker is
   // changed here. Two known centers determine a unique rigid orientation.
   locate(views,basis=identity) {
+    const candidates = this.candidates(views,basis)
+    if (this.tracker || this.count===6) return candidates[0] || null
+    const compatible = candidates.find(p=>this.fits(p.parts))
+    if (compatible) return compatible
+    // A new pair may contradict even the center placement of a lone
+    // face. Keep the original camera readings for a settled recheck.
+    const fallback = candidates[0] || (this.isolated.size && !this.review.length &&
+      this.candidates(views,basis,true)[0])
+    return fallback ? {...fallback,conflict:true,views,basis} : null
+  }
+
+  candidates(views,basis,relax=false) {
     const refs = this.refs
     const readings = views.map(v => {
       let bad = v.uncertain || []
@@ -99,15 +166,17 @@ export class Session {
       return {...v,bad,cells,name}
     })
     const sensed = readings.filter(v => !v.bad.includes(4))
-    if (!sensed.length) return null
+    if (!sensed.length) return []
 
+    const fixed = {...this.names}
+    if (relax) for (const f of this.isolated) delete fixed[f]
     const known = Object.fromEntries(Object.entries(this.names).map(([f,n])=>[n,f]))
     const next = scanOrder.find(f => !this.names[f])
     const main = sensed[0]
-    let best
+    const candidates = []
     for (const position of positions) {
       const {mapping,matrix,rotation} = position
-      const slots = {...this.names}
+      const slots = {...fixed}
       const parts = []
       let cost = 0
       for (const view of sensed) {
@@ -118,9 +187,10 @@ export class Session {
             Object.entries(slots).some(([f,n]) => (n===name && f!==slot) ||
               (n===opposite[name] && f!==oppositeSlot[slot]))) break
         slots[slot]=name
+        if (relax && known[name] && known[name]!==slot) cost += 2
         const canonical = reindex(cells,inverse)
         const stored = this.tracker ? [...face(this.tracker.view.state,slot)] : this.scans[slot]?.map(label)
-        if (stored && !this.review.length) {
+        if (stored && !this.review.length && (!relax || this.names[slot]===name)) {
           const mismatches = canonical.filter((c,i)=>c!=='?' && c!==stored[i]).length
           cost += mismatches*(this.live ? .35 : 1.3)
         }
@@ -141,25 +211,66 @@ export class Session {
           if (this.link?.[main.name]===slot) cost -= 2
         }
       }
-      if (!best || cost<best.cost) best = {cost,parts,orientation,rotation}
+      // Two centers locate a covered third face. Its readable stickers
+      // still constrain the cube while the hidden ones remain unknown.
+      if (sensed.length===2) {
+        for (const view of readings.filter(v=>v.bad.includes(4))) {
+          const {slot,inverse} = mapping[view.side]
+          parts.push({...view,slot,inverse,name:this.centers[slot],
+            canonical:reindex(view.cells,inverse),ordered:reindex(view.samples,inverse)})
+        }
+      }
+      candidates.push({cost,parts,orientation,rotation})
     }
-    if (!best) return null
-    // With two known centers, a third face has a unique location even
-    // when its center is covered. Its hidden cells remain wildcards.
-    if (sensed.length===2) {
-      const {mapping} = positions.find(p=>p.rotation===best.rotation)
-      for (const view of readings.filter(v=>v.bad.includes(4))) {
-        const {slot,inverse} = mapping[view.side]
-        best.parts.push({...view,slot,inverse,name:this.names[slot],
-          canonical:reindex(view.cells,inverse),ordered:reindex(view.samples,inverse)})
+    return candidates.sort((a,b)=>a.cost-b.cost)
+  }
+
+  // A lone square has no shared edge to establish its roll or which way
+  // the user turned the body. On a settled contradiction, try moving
+  // those *whole* grids before asking for another reading. Never split
+  // a measured pair, change a color, or accept an impossible intermediate.
+  rearrange({views,basis}) {
+    const base = this.samples.slice()
+    const loose = [...this.isolated].map(f=>{
+      const samples = face(base,f)
+      base.fill(null,offset(f),offset(f)+9)
+      const turns = new Map()
+      for (let i=0;i<4;i++) {
+        const grid = rotate(samples,i)
+        turns.set(labels(grid).join('/'),grid)
+      }
+      return {f,name:this.names[f],turns:[...turns.values()]}
+    })
+    function place(samples,remaining,placed) {
+      if (!remaining.length) return {samples,placed}
+      const [{f,name,turns},...rest] = remaining
+      const same = faces.find(s=>samples[offset(s)+4] && label(samples[offset(s)+4])===name)
+      const slots = same ? [same] : [f,...faces.filter(s=>s!==f)]
+      for (const slot of slots) {
+        const start = offset(slot)
+        if (!same && samples[start+4]) continue
+        for (const grid of turns) {
+          if (grid.some((c,i)=>samples[start+i] && label(samples[start+i])!==label(c))) continue
+          const next = samples.slice()
+          next.splice(start,9,...grid)
+          if (!inferCube(labels(next),true)) continue
+          const result = place(next,rest,[...placed,slot])
+          if (result) return result
+        }
       }
     }
-    return best
+    for (const frame of this.candidates(views,basis,true)) {
+      const staged = this.stage(frame.parts,base)
+      if (!staged || !inferCube(labels(staged),true)) continue
+      const result = place(staged,loose,[])
+      if (result) return {...result,frame}
+    }
   }
 
   // A rejected reading must not change the reference pose for the next
   // frame or teach the scanner a new relationship between centers.
-  follow({orientation,rotation,parts}) {
+  follow({orientation,rotation,parts,conflict}) {
+    if (conflict) return
     this.following = true
     this.orientation = orientation
     this.rotation = rotation
@@ -174,8 +285,9 @@ export class Session {
   }
 
   accept(frame) {
-    this.follow(frame)
     const {parts,rotation} = frame
+    if (!this.tracker && this.count<6) return this.scan(frame)
+    this.follow(frame)
     this.current = parts[0].slot
     if (this.live) {
       const usable = parts.filter(v=>v.bad.length<=2)
@@ -202,33 +314,80 @@ export class Session {
       if (this.review.length && this.tracker) return {}
       return this.validate()
     }
+  }
 
-    let added = 0
-    for (const v of parts) {
-      if (this.scans[v.slot]) continue
-      // Merge clear patches across overlapping views. Count a face only
-      // when the center and all eight surrounding tiles have been seen.
-      for (const [f,p] of Object.entries(this.partial)) {
-        if (v.name && f!==v.slot && p.name===v.name) delete this.partial[f]
-      }
-      let partial = this.partial[v.slot]
-      if (!partial || (partial.name && v.name && partial.name!==v.name) || partial.samples.some((s,i)=>
-        s && v.canonical[i]!=='?' && label(s)!==v.canonical[i])) {
-        partial = this.partial[v.slot] = {name:v.name,samples:Array(9).fill(null)}
-      }
-      if (v.name) partial.name = v.name
-      v.ordered.forEach((s,i) => {
-        if (v.canonical[i]!=='?') partial.samples[i]=s
-      })
-      if (!partial.samples.every(Boolean)) continue
-      if (this.count && parts.length===1) this.isolated.add(v.slot)
-      this.scans[v.slot] = partial.samples
-      this.names[v.slot] = partial.name
-      delete this.partial[v.slot]
-      added++
+  scan(frame) {
+    const before = this.count
+    const reviewing = this.review.length
+    const repair = frame.conflict && this.isolated.size && !this.review.length && this.rearrange(frame)
+    if (frame.conflict && !repair) return this.recheck(frame.parts)
+    if (repair) frame = repair.frame
+    const {parts} = frame
+    const staged = repair ? repair.samples : this.stage(parts)
+    const observed = staged && labels(staged)
+    const proof = observed && inferCube(observed)
+    if (!proof) return this.recheck(parts)
+    if (repair) {
+      this.scans = {}
+      this.names = {}
+      this.link = null
+      this.isolated = new Set(repair.placed)
     }
-    if (!added) return {duplicate:true}
-    return this.count===6 ? this.validate() : {added}
+    this.follow(frame)
+    this.current = parts[0].slot
+    this.samples = staged
+    this.observed = observed
+    this.proof = proof
+    this.placements.clear()
+    for (const part of parts) {
+      if (!before || parts.length>1) {
+        this.joined.add(part.slot)
+        this.isolated.delete(part.slot)
+      }
+      if (readable(part)) this.review = this.review.filter(slot=>slot!==part.slot)
+    }
+    for (const f of faces) {
+      const samples = face(staged,f)
+      if (samples.some(s=>!s)) continue
+      if (before && !this.joined.has(f) && !this.scans[f] && parts[0].slot===f) this.isolated.add(f)
+      this.scans[f] = samples
+      this.names[f] = label(samples[4])
+    }
+    if (this.count===6) {
+      this.review = []
+      return this.validate()
+    }
+    const added = this.count-before
+    if (added) return {added}
+    if (this.review.length<reviewing) return {rechecked:true}
+    if (parts.some(p=>p.bad.length)) return {uncertain:parts[0].bad}
+    return {duplicate:true}
+  }
+
+  recheck(parts) {
+    if (!this.proof) return {conflict:true}
+    // Nothing from the rejected view reaches the replica. A direct
+    // disagreement requests a fresh, complete reading of the same face.
+    // With an unseen face, test which earlier face could explain the clash.
+    const changed = parts.filter(p=>p.name && this.scans[p.slot] &&
+      p.canonical.some((c,i)=>c!=='?' && c!==this.observed[offset(p.slot)+i]))
+    const queue = changed.map(p=>p.slot)
+    const staged = this.stage(parts)
+    if (!queue.length && staged) {
+      const proposed = labels(staged)
+      for (const f of Object.keys(this.scans)) {
+        const copy = proposed.slice()
+        for (let i=0;i<9;i++) if (i!==4) copy[offset(f)+i] = null
+        if (inferCube(copy,true)) queue.push(f)
+      }
+    }
+    for (const p of parts) if (p.name && !this.scans[p.slot]) {
+      this.recheckNames[p.slot] = p.name
+      queue.push(p.slot)
+    }
+    this.review = [...new Set([...this.review,...queue])]
+    this.placements.clear()
+    return {conflict:true}
   }
 
   validate() {
@@ -301,8 +460,10 @@ export class SteadyViews {
       const key = part.slot
       const signature = part.canonical.join('/')
       const prior = this.pending.get(key)
-      if (!prior || now-prior.last>1000 || prior.signature!==signature || prior.live!==live) {
-        this.pending.set(key,{signature,live,since:now,last:now})
+      const conflict = !!frame.conflict
+      if (!prior || now-prior.last>1000 || prior.signature!==signature || prior.live!==live ||
+          prior.conflict!==conflict) {
+        this.pending.set(key,{signature,live,conflict,since:now,last:now})
         continue
       }
       prior.last = now

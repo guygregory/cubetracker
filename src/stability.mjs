@@ -1,4 +1,4 @@
-import {clamp, distance, interpolate} from './geometry.mjs'
+import {apply, cameraPoint, clamp, corners, distance, dot, facePoint, frames, interpolate, multiply, rotationMatrix} from './geometry.mjs'
 
 // A new orientation, a large change of scale, or a different object in the
 // guide must persist before it can affect *either* the display or the scan.
@@ -60,40 +60,41 @@ export class MotionFilter {
   }
 }
 
-// The detector can pick a different leading face or top corner on every
-// frame. Index each guide in the physical face's own row and column order
-// before blending, so a switch never interpolates across the cube.
-const vertexOrders = new Map()
-let order = Array.from({length:16},(_,i)=>i)
-for (const corner of [0,2,8,6]) {
-  vertexOrders.set(corner,order)
-  order = order.map((_,i)=>order[3-Math.floor(i/4)+4*(i%4)])
-}
-
+// Smooth a single camera in the cube's own coordinate system. Even when
+// the leading face changes or a new side appears, the 3x3 grids are always
+// projections of adjacent unit squares with exactly the same shared edge.
 export class GuideFilter {
   constructor() { this.faces = new Map() }
-  clear() { this.faces.clear() }
+  clear() {
+    this.faces.clear()
+    this.lens = null
+  }
 
-  update(parts,now) {
+  update({parts,rotation},lens,now) {
     const current = new Set(parts.map(v=>v.slot))
     const overlap = parts.some(v=>this.faces.has(v.slot))
-    let moved = !overlap
-    for (const {slot,inverse,vertices,canonical} of parts) {
-      const ordered = vertexOrders.get(inverse[0]).map(i=>vertices[i])
+    const next = {...lens,basis:multiply(lens.basis,rotationMatrix(rotation))}
+    const prior = this.lens
+    let error = Infinity
+    if (prior && overlap && prior.width===lens.width && prior.height===lens.height) {
+      error = 0
+      for (const {slot} of parts) for (const point of corners[slot]) {
+        const [x,y] = cameraPoint(next,point), [u,v] = cameraPoint(prior,point)
+        error = Math.max(error,Math.hypot(x-u,y-v))
+      }
+    }
+    const blend = error>18 ? 1 : weight(error/.95,clamp(now-this.at,1,130))
+    this.lens = blend===1 ? next : {...next,
+      basis:interpolate(prior.basis,next.basis,blend),
+      origin:next.origin.map((v,i)=>prior.origin[i]+blend*(v-prior.origin[i]))
+    }
+    this.at = now
+    for (const {slot,canonical} of parts) {
       let guide = this.faces.get(slot)
       if (!guide) {
-        guide = {since:now,vertices:ordered,at:now,warnings:new Map()}
+        guide = {since:now,warnings:new Map()}
         this.faces.set(slot,guide)
       }
-      const dt = clamp(now-guide.at,1,130)
-      const error = Math.max(...ordered.map(([x,y],i)=>
-        Math.hypot(x-guide.vertices[i][0],y-guide.vertices[i][1])))
-      if (error>14) moved = true
-      const blend = error>18 ? 1 : weight(error/.95,dt)
-      guide.vertices = ordered.map((p,i)=>p.map((v,k)=>{
-        const prior = guide.vertices[i][k]
-        return prior+(v-prior)*blend
-      }))
       guide.at = now
       guide.visible ||= !overlap || now-guide.since>=65
       guide.bad = []
@@ -110,10 +111,19 @@ export class GuideFilter {
         if (mark?.visible) guide.bad.push(i)
       })
     }
+    const [x,y,z] = this.lens.origin
+    const visible = []
     for (const [slot,guide] of this.faces) {
-      if (!current.has(slot) && (moved || !guide.visible || now-guide.at>155)) this.faces.delete(slot)
+      if (!current.has(slot) && (error>14 || !guide.visible || now-guide.at>155)) {
+        this.faces.delete(slot)
+        continue
+      }
+      if (!guide.visible || dot(apply(this.lens.basis,frames[slot][0]),[-x,-y,z])<=.5) continue
+      const vertices = Array.from({length:16},(_,i)=>
+        cameraPoint(this.lens,facePoint(slot,i%4/3-.5,Math.floor(i/4)/3-.5)))
+      visible.push({vertices,bad:guide.bad})
     }
-    return [...this.faces.values()].filter(g=>g.visible)
+    return visible
   }
 }
 

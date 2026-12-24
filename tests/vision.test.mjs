@@ -33,6 +33,11 @@ test('two opposite three-face views reconstruct the scramble without a forced re
   const session=new Session()
   const first=scan(session,cube,corner)
   assert.equal(session.count,3)
+  assert.deepEqual(session.centers,{U:'white',R:'red',F:'blue',D:'yellow',L:'orange',B:'green'})
+  for (const i of [31,40,49]) {
+    assert.equal(session.inferred[i],true)
+    assert.equal(session.samples[i],null)
+  }
   assert.ok(distance(first.located.orientation,first.frame.basis)<.08)
   const basis = multiply(first.frame.basis,rotationMatrix("y2 z'"))
   const second=scan(session,cube,{basis,size:165})
@@ -64,7 +69,11 @@ test('partly hidden third face contributes visible cells without overwriting sav
   assert.equal(view.located.parts.length,3)
   assert.equal(session.count,2)
   const held = structuredClone(session.scans)
-  assert.equal(session.stickers.filter(c=>c!=='blank').length,25)
+  assert.equal(session.observed.filter(Boolean).length,25)
+  assert.ok(session.inferred.some(Boolean))
+  session.stickers.forEach((color,i)=>{
+    if (color!=='blank') assert.equal(color,session.centers[cube.asString()[i]])
+  })
   scan(session,cube,corner,[['R',0]])
   assert.equal(session.count,3)
   assert.deepEqual(session.scans.F,held.F)
@@ -128,16 +137,19 @@ test('dim blurred corner with a covered tile prioritizes complete planes over a 
   assert.equal(session.count,2)
 })
 
-test('a hidden center is left blank until its own color is visible',()=>{
+test('a hidden center can be deduced without completing the scan of its face',()=>{
   const cube = new Cube().move(scramble)
   const session = new Session()
   scan(session,cube,corner,[['R',4]])
   assert.equal(session.count,2)
   assert.equal(session.names.R,undefined)
-  assert.equal(session.stickers.filter(c=>c==='blank').length,28)
+  assert.equal(session.observed.filter(Boolean).length,26)
+  assert.equal(session.centers.R,'red')
+  assert.equal(session.inferred[13],true)
   scan(session,cube,corner,[['R',1]])
   assert.equal(session.count,3)
   assert.equal(session.names.R,'red')
+  assert.equal(session.inferred[13],false)
 })
 
 // Cream whites, soft seams and large blocks of the same color made a
@@ -212,4 +224,45 @@ test('a small grid well outside the guide cannot pull the replica into the backg
   const read = shift=>detect(cv,rasterize(cv,photograph(state,{size:104,shift})))
   assert.equal(read([0,0]).views?.length,1)
   assert.equal(read([-165,0]).missing,true)
+})
+
+test('a one- or two-tile-wide blue band is never a face, even with seams and blur',()=>{
+  for (const columns of [1,2,3]) for (const j of [2,4,6]) for (const sideways of [0,Math.PI/2]) {
+    const frame = photograph(new Cube().asString(),{
+      size:154+j-5,gap:.08,colors:warm,shift:[0,1],
+      roll:(j-6)*.125+sideways,yaw:.098*Math.sin(j*1.4),tilt:.08*Math.cos(j)
+    })
+    const border = frame.polygons.shift()
+    const [a,b,c,d] = border.points
+    const end = (u,v)=>u.map((x,i)=>x+(v[i]-x)*columns/3)
+    border.points = [a,end(a,b),end(d,c),d]
+    frame.polygons = [border,...frame.polygons.filter((_,i)=>i%3<columns)]
+    const image = rasterize(cv,frame)
+    const mat = cv.matFromImageData(image)
+    cv.GaussianBlur(mat,mat,new cv.Size(7,7),1.23)
+    image.data.set(mat.data)
+    mat.delete()
+    const result = detect(cv,image)
+    if (columns<3) assert.ok(result.missing,'false grid on '+columns+' columns at '+j)
+    else {
+      assert.equal(result.views?.length,1)
+      assert.ok(result.views[0].samples.every(c=>label(hsv(c))==='blue'))
+      // A solid blue face has four indistinguishable upright corners.
+      const pose = sideways ? multiply(result.orientation,rotationMatrix("z'")) : result.orientation
+      assert.ok(distance(pose,frame.basis)<.18)
+    }
+  }
+})
+
+test('a white center with a logo and a blue column uses the entire mixed grid',()=>{
+  const state = [...new Cube().asString()]
+  state.splice(18,9,...'URFBUFBLF')
+  const cube = {asString:()=>state.join('')}
+  for (const gap of [.012,.043,.08]) for (const roll of [-.32,.05,.42]) {
+    const {frame,reading} = indoorFrame(cube,{size:155,gap,roll,yaw:.06,tilt:.027})
+    assert.equal(reading.views?.length,1)
+    assert.ok(distance(frame.basis,reading.orientation)<.16)
+    assert.deepEqual(reading.views[0].samples.map(c=>label(hsv(c))),
+      ['white','red','blue','green','white','blue','green','orange','blue'])
+  }
 })

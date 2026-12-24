@@ -1,5 +1,5 @@
-// Frames never leave this dedicated worker. Return only the pose, grid
-// coordinates, quality flags and nine color samples per visible face.
+// Frames never leave this dedicated worker. Return only the camera pose,
+// projection, quality flags and nine color samples per visible face.
 importScripts('../vendor/opencv.js')
 
 async function ready() {

@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import Cube from '../vendor/cube.js'
-import {distance,identity,rotate} from '../src/geometry.mjs'
+import {distance,identity,multiply,rotate,rotationMatrix,transpose} from '../src/geometry.mjs'
 import {GuideFilter,MotionFilter,StableText} from '../src/stability.mjs'
 
 globalThis.Cube = Cube
@@ -72,34 +72,37 @@ test('alternating tilt estimates settle while a sustained change still gets thro
   assert.ok(Math.abs(target.size-pose.size)<.005)
 })
 
-const vertices = Array.from({length:16},(_,k)=>[120+50*(k%4),70+50*Math.floor(k/4)])
-const face = (slot,dx=0,bad=false) => ({
-  slot,vertices:vertices.map(([x,y])=>[x+dx,y]),
-  inverse:[0],canonical:[...(bad?'?FFFFFFFF':'FFFFFFFFF')]
+const face = (slot,bad=false) => ({
+  slot,canonical:[...(bad?'?FFFFFFFF':'FFFFFFFFF')]
 })
+const angled = rotate(identity[1],-.65)
+const lens = (basis=angled,x=0)=>({basis,origin:[x,0,4],focal:525,width:390,height:290})
+const frame = (parts,rotation='')=>({parts,rotation})
 
-test('a change of leading face or corner keeps each grid on its own stickers',()=>{
+test('leading face changes and motion keep the filtered grids joined on the same edge',()=>{
   const guides = new GuideFilter()
-  const first = face('F'), other = face('R',150)
-  guides.update([first,other],0)
-  const rolled = {...first,inverse:[2],vertices:vertices.map((_,i)=>
-    vertices[Math.floor(i/4)+4*(3-i%4)])}
-  const stable = guides.update([other,rolled],75)
-  assert.deepEqual(stable[0].vertices,first.vertices)
-  assert.deepEqual(stable[1].vertices,other.vertices)
-  const shifted = guides.update([face('F',2),other],115)
-  assert.ok(shifted[0].vertices[0][0]>120 && shifted[0].vertices[0][0]<121)
-  assert.equal(guides.update([face('F',55)],155).length,1)
-  assert.equal(guides.update([face('F',55)],200)[0].vertices[0][0],175)
+  const f=face('F'),r=face('R')
+  const first = guides.update(frame([f,r]),lens(),0)
+  const turned = multiply(angled,transpose(rotationMatrix('y')))
+  const stable = guides.update(frame([r,f],'y'),lens(turned),75)
+  assert.deepEqual(stable,first)
+  const shifted = guides.update(frame([f,r]),lens(angled,.012),115)
+  const movement = shifted[0].vertices[0][0]-first[0].vertices[0][0]
+  assert.ok(movement>0 && movement<1)
+  for (let i=0;i<4;i++) {
+    assert.deepEqual(shifted[0].vertices[i*4+3],shifted[1].vertices[i*4])
+  }
+  assert.equal(guides.update(frame([f]),lens(angled,.35),155).length,1)
 })
 
 test('warning polygons cover the right stickers in all 24 cube orientations',()=>{
-  for (const {mapping} of layouts) for (const {slot,inverse} of Object.values(mapping)) {
+  for (const {mapping,rotation} of layouts) {
+    const {slot,inverse} = mapping.F
     const guides = new GuideFilter()
-    const [grid] = guides.update([{...face(slot),inverse}],0)
+    const [grid] = guides.update(frame([face(slot)],rotation),lens(identity),0)
     for (const [i,local] of inverse.entries()) {
       const j = i+Math.floor(i/3)
-      const midpoint = grid.vertices[j].map((v,k)=>(v+grid.vertices[j+5][k])/2)
+      const midpoint = grid.vertices[j].map((v,k)=>Math.round((v+grid.vertices[j+5][k])/2))
       assert.deepEqual(midpoint,[145+50*(local%3),95+50*Math.floor(local/3)])
     }
   }
@@ -107,22 +110,23 @@ test('warning polygons cover the right stickers in all 24 cube orientations',()=
 
 test('short losses, spurious faces and warnings do not flicker the overlays',()=>{
   const guides = new GuideFilter()
-  const f=face('F'), r=face('R',145), uncertain=face('F',0,true)
-  assert.equal(guides.update([f],0).length,1)
-  const flash = guides.update([uncertain,r],60)
+  const f=face('F'), r=face('R'), uncertain=face('F',true)
+  const update = (parts,now)=>guides.update(frame(parts),lens(),now)
+  assert.equal(update([f],0).length,1)
+  const flash = update([uncertain,r],60)
   assert.equal(flash.length,1)
   assert.deepEqual(flash[0].bad,[])
-  assert.equal(guides.update([f],120).length,1)
-  guides.update([uncertain,r],280)
-  const blocked = guides.update([uncertain,r],400)
+  assert.equal(update([f],120).length,1)
+  update([uncertain,r],280)
+  const blocked = update([uncertain,r],400)
   assert.equal(blocked.length,2)
   assert.deepEqual(blocked[0].bad,[0])
-  assert.equal(guides.update([f],480).length,2)
-  const recovered = guides.update([f],610)
+  assert.equal(update([f],480).length,2)
+  const recovered = update([f],610)
   assert.equal(recovered.length,1)
   assert.deepEqual(recovered[0].bad,[])
   guides.clear()
-  assert.equal(guides.update([r],680).length,1)
+  assert.equal(update([r],680).length,1)
 })
 
 test('guidance changes only for sustained conditions and clears on reset',()=>{
