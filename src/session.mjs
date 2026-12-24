@@ -63,13 +63,13 @@ export class Session {
     }
     if (this.ask) return `Show the ${this.names[this.ask]} center with ${this.names[top[this.ask]]} on top to check the last turn.`
     if (this.live) return 'Turn one layer at a time. Keep two faces visible when you can.'
-    if (!this.count) return 'Show one face or angle the cube to show two or three. Keep the layers still.'
+    if (!this.count) return 'Show one, two or three faces. Keep the layers still.'
     if (this.count===5) {
       const last = faces.find(f=>!this.names[f])
       return `Show the ${opposite[this.names[oppositeSlot[last]]]} center with a neighboring face in view.`
     }
     if (this.count===4 && !this.names.U && !this.names.D)
-      return 'Tilt the top toward the camera. Keep part of the current face in view as you turn.'
+      return 'Tilt the top toward the camera. Keep the front in view.'
     if (this.count<4 && this.names[this.current] && !this.names.U && !this.names.D && !this.names.L) {
       const direction = mirrored ? 'right' : 'left'
       return `Move the ${this.names[this.current]} center ${direction} in the preview. Keep the same face on top.`
@@ -124,13 +124,13 @@ export class Session {
           const mismatches = canonical.filter((c,i)=>c!=='?' && c!==stored[i]).length
           cost += mismatches*(this.live ? .35 : 1.3)
         }
-        parts.push({...view,slot,canonical,ordered:reindex(view.samples,inverse)})
+        parts.push({...view,slot,inverse,canonical,ordered:reindex(view.samples,inverse)})
       }
       if (parts.length!==sensed.length) continue
       const orientation = multiply(basis,matrix)
       cost += distance(orientation,this.orientation)
-      if (!this.count) cost += 10*distance(matrix,identity)
-      else if (sensed.length===1 && main.side==='F') {
+      if (!this.count && !this.following) cost += 10*distance(matrix,identity)
+      else if (this.count && sensed.length===1 && main.side==='F') {
         const slot = parts[0].slot
         if (this.review[0]===slot || this.ask===slot) cost += 8*distance(matrix,rotationMatrix(pose[slot]))
         else if (!known[main.name]) {
@@ -150,16 +150,22 @@ export class Session {
       const {mapping} = positions.find(p=>p.rotation===best.rotation)
       for (const view of readings.filter(v=>v.bad.includes(4))) {
         const {slot,inverse} = mapping[view.side]
-        best.parts.push({...view,slot,name:this.names[slot],
+        best.parts.push({...view,slot,inverse,name:this.names[slot],
           canonical:reindex(view.cells,inverse),ordered:reindex(view.samples,inverse)})
       }
     }
-    this.orientation = best.orientation
-    this.rotation = best.rotation
-    if (best.parts.length>1 && best.parts.some(p=>known[p.name])) {
-      this.link = Object.fromEntries(best.parts.filter(p=>p.name).map(p=>[p.name,p.slot]))
-    }
     return best
+  }
+
+  // A rejected reading must not change the reference pose for the next
+  // frame or teach the scanner a new relationship between centers.
+  follow({orientation,rotation,parts}) {
+    this.following = true
+    this.orientation = orientation
+    this.rotation = rotation
+    if (parts.length>1 && parts.some(p=>p.name && this.names[p.slot]===p.name)) {
+      this.link = Object.fromEntries(parts.filter(p=>p.name).map(p=>[p.name,p.slot]))
+    }
   }
 
   observe(samples) {
@@ -167,9 +173,10 @@ export class Session {
     return frame ? this.accept(frame) : {wrongFace:true}
   }
 
-  accept({parts,rotation}) {
+  accept(frame) {
+    this.follow(frame)
+    const {parts,rotation} = frame
     this.current = parts[0].slot
-    this.rotation = rotation
     if (this.live) {
       const usable = parts.filter(v=>v.bad.length<=2)
       if (!usable.length) return {uncertain:parts[0].bad}
@@ -278,13 +285,8 @@ export class SteadyViews {
   // intact grid may be on the moving layer. If its normal is still at the
   // same oblique angle, that rotation is poor evidence for a body roll.
   rotatingLayer(frame,now) {
-    const clear = frame.parts.filter(v=>!v.bad.includes(4))
-    if (clear.length>1) {
-      this.joint = {orientation:frame.orientation,at:now}
-      return false
-    }
-    if (!this.joint || !clear.length || now-this.joint.at>500) return false
-    const axis = frames[clear[0].slot][0]
+    if (frame.parts.length!==1 || !this.joint || now-this.joint.at>500) return false
+    const axis = frames[frame.parts[0].slot][0]
     const prior = apply(this.joint.orientation,axis)
     const normal = apply(frame.orientation,axis)
     return normal[2]<.92 && dot(normal,prior)>.98 &&
@@ -292,12 +294,14 @@ export class SteadyViews {
   }
 
   select(frame,now,live) {
+    // Only remember multi-face observations that passed the motion check.
+    if (live && frame.parts.length>1) this.joint = {orientation:frame.orientation,at:now}
     const stable = []
     for (const part of frame.parts) {
       const key = part.slot
       const signature = part.canonical.join('/')
       const prior = this.pending.get(key)
-      if (!prior || prior.signature!==signature || prior.live!==live) {
+      if (!prior || now-prior.last>1000 || prior.signature!==signature || prior.live!==live) {
         this.pending.set(key,{signature,live,since:now,last:now})
         continue
       }

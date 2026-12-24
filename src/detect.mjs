@@ -1,5 +1,5 @@
 import {adjoining,fitPose} from './pose.mjs'
-import {hsv} from './colors.mjs'
+import {hsv,white} from './colors.mjs'
 
 // Work in camera pixels until a set of neighboring planes has been matched.
 // Every quad winds clockwise in the image. Start at the most upright corner.
@@ -157,7 +157,10 @@ function stickerPlanes(cv,image,own,strips) {
     if (!pose) continue
     const strong = found.length>=7 && pose.residual<.055 && residual<.38
     if (strong) complete.push(new Set(found.map(t=>t.tile.id)))
-    planes.push({quad,score:score-residual*4-pose.residual*18,strong,neighbors:pose.neighbors})
+    // A few stickers across two planes can form a plausible but oversized
+    // grid. Let a cleaner color boundary take priority over a poor fit.
+    const confidence = score-residual*4-pose.residual*18
+    planes.push({quad,score:confidence,strong,weak:!strong && confidence<3.4,neighbors:pose.neighbors})
   }
   return planes.sort((a,b)=>b.score-a.score).filter((v,i,all) =>
     !all.slice(0,i).some(u=>dist(middle(u.quad),middle(v.quad))<Math.sqrt(area(v.quad))*.46))
@@ -182,6 +185,38 @@ function junctions(image,q) {
   return gaps
 }
 
+// A single band can have dark seams along its length, but it has no
+// three-way split across its width. Look for contrast across BOTH sets of
+// dividers. On a stickerless face it may exist only at the four recesses.
+function divided({width,height,data},q) {
+  const point = squareMap(q)
+  const sample = (u,v) => {
+    const [x,y] = point(u,v)
+    if (x<0 || y<0 || x>width-1 || y>height-1) return -1
+    return (Math.round(y)*width+Math.round(x))*4
+  }
+  for (const vertical of [true,false]) for (const line of [1,2]) {
+    let hits = 0
+    for (const t of [.5,1,2,1.5,2.5,.94,1.94,1.06,2.06]) {
+      const at = u=>vertical ? sample(u,t) : sample(t,u)
+      const left = at(line-.28), right = at(line+.28)
+      if (left<0 || right<0) continue
+      let contrast = 0
+      for (let k=0;k<3;k++) contrast = Math.max(contrast,Math.abs(data[left+k]-data[right+k]))
+      if (contrast<30) {
+        for (let s=-3;s<=3;s++) {
+          const i=at(line+s*.05)
+          if (i<0) continue
+          for (let k=0;k<3;k++) contrast = Math.max(contrast,Math.min(data[left+k],data[right+k])-data[i+k])
+        }
+      }
+      if (contrast>=16 && ++hits>=2) break
+    }
+    if (hits<2) return false
+  }
+  return true
+}
+
 // On a solved stickerless cube the outer color boundary is often clearer
 // than the seams. Find each color separately, including away from the image
 // center. A plain colored rectangle does not have recessed intersections.
@@ -196,9 +231,9 @@ function solidPlanes(cv,image,own,strips) {
     const v=Math.max(r,g,b), d=v-Math.min(r,g,b)
     if (v<60) continue
     let group
-    if (d<v*.27 && v>=145) group=1
-    else if (d>v*.42) {
-      const hue = v===r ? (g-b)/d : v===g ? 2+(b-r)/d : 4+(r-g)/d
+    const hue = !d ? 0 : v===r ? (g-b)/d : v===g ? 2+(b-r)/d : 4+(r-g)/d
+    if (v>=130 && white(hue*60,d/v,v)) group=1
+    else if (d>v*.42 && !(hue<.78 && d<v*.68)) {
       // Red and orange are opposite on a standard cube, so a solved pair
       // can share a search mask. The actual samples retain the original hue.
       group = hue<.65 || hue>5.25 ? 2 : hue<1.34 ? 3 : hue<2.94 ? 4 : 5
@@ -207,16 +242,27 @@ function solidPlanes(cv,image,own,strips) {
     counts[group]++
   }
   const planes = []
-  for (let group=1;group<counts.length;group++) {
-    if (counts[group]<h*h*.022) continue
+  // The combined silhouette can recover a mixed face whose individual
+  // colors only form narrow rectangles or L shapes.
+  for (let group=0;group<counts.length;group++) {
+    if (group && counts[group]<h*h*.022) continue
     const dest = mask.data
-    for (let i=0;i<dest.length;i++) dest[i] = regions[i]===group ? 255 : 0
+    for (let i=0;i<dest.length;i++) dest[i] = (group ? regions[i]===group : regions[i]) ? 255 : 0
     cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel)
     for (const {q} of contours(cv,mask,h*h*.009,h*h*1.12,true)) {
-      if (strips.length<48) strips.push(q)
+      if (group && strips.length<48) strips.push(q)
       if (!acceptable(q,image)) continue
+      if (!group) {
+        // The combined silhouette is only a face near square-on. At
+        // a corner it can enclose two planes and span their shared edge.
+        const across = dist(q[0],q[1])+dist(q[3],q[2])
+        const down = dist(q[0],q[3])+dist(q[1],q[2])
+        if (Math.max(across,down)>1.12*Math.min(across,down)) continue
+        const skew = Math.hypot(...q[0].map((x,k)=>x-q[1][k]+q[2][k]-q[3][k]))
+        if (skew>.046*Math.min(across,down)) continue
+      }
       const gaps = junctions(image,q)
-      if (gaps>=2) planes.push({quad:q,score:3+gaps,weak:gaps<3})
+      if (gaps>=2 && divided(image,q)) planes.push({quad:q,score:3+gaps,weak:gaps<3})
     }
   }
   // After a turn, one color can fill a whole row and another the other
@@ -232,7 +278,7 @@ function solidPlanes(cv,image,own,strips) {
       const p = squareMap(q)
       if (![1,2].some(k => dist(p(3,k),a[u])<.13*length && dist(p(0,k),a[(u+1)%4])<.13*length)) continue
       const gaps = junctions(image,q)
-      if (gaps>=2) planes.push({quad:upright(q),score:3+gaps,weak:gaps<3})
+      if (gaps>=2 && divided(image,q)) planes.push({quad:upright(q),score:3+gaps,weak:gaps<3})
     }
   }
   return planes
@@ -251,7 +297,7 @@ function extendBands(cv,image,strips) {
     const factor = ratio>2.35 ? 3 : 1.5
     const extend = (p,q) => p.map((v,k)=>v+(q[k]-v)*factor)
     const quad = [a,b,extend(b,c),extend(a,d)]
-    if (!acceptable(quad,image) || junctions(image,quad)<3) continue
+    if (!acceptable(quad,image) || junctions(image,quad)<3 || !divided(image,quad)) continue
     const pose = fitPose(cv,[{side:'F',quad}],image.width,image.height)
     if (!pose || pose.residual>.075) continue
     const point = squareMap(quad)
@@ -264,7 +310,13 @@ function extendBands(cv,image,strips) {
       const inner=index(u,2.72), outer=index(u,3.22)
       if ([0,1,2].some(k=>Math.abs(image.data[inner+k]-image.data[outer+k])>36)) edges++
     }
-    if (edges>=2) planes.push({quad:upright(quad),score:4-pose.residual*15})
+    if (edges>=2) {
+      // Both directions can have an edge. Extending onto a neighboring
+      // face tends to cut through stickers instead of finding their centers.
+      const {uncertain} = read(image,{quad})
+      planes.push({quad:upright(quad),score:4-pose.residual*15,
+        weak:uncertain.length>=2,penalty:uncertain.length ? .25 : 0})
+    }
   }
   return planes
 }
@@ -293,7 +345,7 @@ function read(image,{side,quad}) {
     const [h,s,v] = hsv(median)
     // A muted warm patch (often a finger or background) is poor evidence
     // for a saturated red/orange tile, even if the entire patch is covered.
-    const muted = (h<47 || h>335) && s>.26 && s<.68
+    const muted = (h<47 || h>335) && !white(h,s,v) && s<.68
     if (n<40 || v<55 || muted ||
         channels.some(a=>a[n-1-tail]-a[tail]>76)) uncertain.push(i)
     return median
@@ -324,7 +376,7 @@ export function detect(cv,image) {
       const pos = middle(quad), span = Math.sqrt(area(quad))
       const offset = dist(pos,center)/height
       if (offset>.55 || planes.some(other=>dist(pos,other.pos)<span*.28)) continue
-      planes.push({...plane,pos,rank:span*(1-offset*.7+plane.score*.035)})
+      planes.push({...plane,pos,rank:span*(1-offset*.7+plane.score*.035-(plane.penalty||0))})
     }
     planes.sort((a,b)=>b.rank-a.rank)
     let best
@@ -345,7 +397,9 @@ export function detect(cv,image) {
       for (const group of groups) {
         if (group.length <= (best?.views.length || 0)) break
         const pose = fitPose(cv,group,width,height)
-        if (!pose) continue
+        // Reject background grids at the edge of the camera. Check the
+        // center of the whole cube, not each of its visible side faces.
+        if (!pose || pose.center.some(v=>Math.abs(v)>.39)) continue
         const views = group.map(view=>read(image,view))
         if (views[0].uncertain.length>4 || views.slice(1).some(v=>v.uncertain.length>3)) continue
         best = {views,pose}
@@ -366,7 +420,7 @@ export function detect(cv,image) {
       const extra = read(image,neighbor)
       if (extra.uncertain.length<=3) views.push(extra)
     }
-    return {views,orientation:pose.orientation,size:pose.size,focal:pose.focal}
+    return {views,orientation:pose.orientation,size:pose.size,focal:pose.focal,center:pose.center}
   } finally {
     for (const mat of mats) mat.delete()
   }

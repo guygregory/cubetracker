@@ -1,4 +1,4 @@
-import {apply, corners, cross, frames, identity, multiply, projectPoint, rotate, transpose, unit} from './geometry.mjs'
+import {apply, clamp, corners, cross, frames, identity, interpolate, multiply, projectPoint, rotate, transpose, unit} from './geometry.mjs'
 
 // Match edges in reverse winding. For example the front face's right edge
 // runs down and the right face's left edge runs up. Reindex the neighbor so
@@ -60,17 +60,20 @@ export function fitPose(cv,views,width,height) {
     let orientation = multiply(transpose([right,up,forward]),basis)
     const depth = Math.hypot(x,y,z)
     if (views.some(v => apply(orientation,frames[v.side][0])[2]*depth <= .46)) return
-    // Rounded tile corners bias the estimate at small angles. If neither
-    // neighboring plane is actually visible, keep just the measured roll.
-    if (views.length===1 && orientation[2][2]>.989 &&
-        Math.max(Math.abs(orientation[0][2]),Math.abs(orientation[1][2]))*depth<.55) {
+    // Rounded corners make small tilts noisy. Taper them continuously near
+    // square-on, preserving roll and full tilt when the side becomes visible.
+    if (views.length===1 && orientation[2][2]>.95) {
       const [u,v] = orientation
-      orientation = rotate(identity[2],Math.atan2(u[1]-v[0],u[0]+v[1]))
+      const roll = rotate(identity[2],Math.atan2(u[1]-v[0],u[0]+v[1]))
+      const tilt = Math.max(Math.abs(u[2]),Math.abs(v[2]))
+      const t = clamp((tilt-Math.min(.095,.35/depth))/.14,0,1)
+      orientation = interpolate(roll,orientation,t*t*(3-2*t))
     }
     const neighbors = neighbor.filter(side => !views.some(v=>v.side===side) &&
       apply(orientation,frames[side][0])[2] > .5/depth+.15)
       .map(side=>({side,quad:corners[side].map(project)}))
-    return {orientation, size:focal/depth/height, focal:focal/height, residual:error, neighbors}
+    const center = project([0,0,0]).map((p,i)=>(p-(i?height:width)/2)/height)
+    return {orientation, center, size:focal/depth/height, focal:focal/height, residual:error, neighbors}
   } catch {
     // A degenerate contour can make the solver reject its input. It must
     // not stop the camera or affect the last confirmed cube.

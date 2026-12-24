@@ -3,12 +3,13 @@ import assert from 'node:assert/strict'
 import Cube from '../vendor/cube.js'
 import cv from '../vendor/opencv.js'
 import {detect} from '../src/detect.mjs'
-import {hsv} from '../src/colors.mjs'
+import {hsv, label} from '../src/colors.mjs'
 import {distance, multiply, rotationMatrix} from '../src/geometry.mjs'
 import {photograph, rasterize} from './frames.mjs'
 
 globalThis.Cube=Cube
 const {Session} = await import('../src/session.mjs')
+const {face,pose} = await import('../src/model.mjs')
 const scramble = "R U F' L D2 B R' U R2 B' L F"
 const corner = {size:165,yaw:-.78,tilt:.55,roll:-.23}
 if (!cv.Mat) await new Promise(resolve=>{cv.onRuntimeInitialized=resolve})
@@ -137,4 +138,78 @@ test('a hidden center is left blank until its own color is visible',()=>{
   scan(session,cube,corner,[['R',1]])
   assert.equal(session.count,3)
   assert.equal(session.names.R,'red')
+})
+
+// Cream whites, soft seams and large blocks of the same color made a
+// two-column strip compete with the full face as the cube moved slightly.
+const warm = {U:[219,185,137],R:[181,9,17],F:[20,57,99],D:[225,183,9],L:[203,64,7],B:[40,153,46]}
+function indoorFrame(cube,options) {
+  const frame = photograph(cube.asString(),{colors:warm,shift:[0,1],...options})
+  const image = rasterize(cv,frame)
+  const mat = cv.matFromImageData(image)
+  if (cube.asString()[22]==='U') cv.circle(mat,new cv.Point(230,181),7,new cv.Scalar(28,63,104,255),3)
+  cv.GaussianBlur(mat,mat,new cv.Size(7,7),1.18)
+  image.data.set(mat.data)
+  mat.delete()
+  return {frame,reading:detect(cv,image)}
+}
+
+function indoorView(cube,gap,step) {
+  const {frame,reading} = indoorFrame(cube,{
+    gap,size:146+step,roll:(step-4)*.067,tilt:.06*Math.cos(step),yaw:.048*Math.sin(step*1.4)
+  })
+  assert.equal(reading.views?.length,1)
+  assert.deepEqual(reading.views[0].uncertain,[])
+  assert.ok(distance(reading.orientation,frame.basis)<.16,'spurious tilt on a nearly flat face')
+  return reading
+}
+
+test('a blue strip stays part of the same grid throughout a gentle roll',()=>{
+  const cube = new Cube().move('F L')
+  for (let step=0;step<9;step++) {
+    const {views} = indoorView(cube,.043,step)
+    assert.deepEqual(views[0].samples.map(c=>label(hsv(c))),
+      ['white','blue','blue','white','blue','blue','orange','blue','blue'])
+  }
+})
+
+test('warm light and a center logo still yield the correct six-face position',()=>{
+  const cube = new Cube().move('F L')
+  for (const gap of [.012,.043]) {
+    const session = new Session()
+    for (const f of 'FRBLUD') {
+      const {views,orientation} = indoorView(cube.clone().move(pose[f]),gap,7)
+      const located = session.locate(views.map(v=>({...v,samples:v.samples.map(hsv)})),orientation)
+      assert.equal(located.parts[0].slot,f)
+      session.accept(located)
+    }
+    assert.ok(session.live)
+    assert.equal(session.tracker.state,cube.asString())
+  }
+})
+
+test('a tilt from two blue columns to a corner does not slide the grid onto a neighbor',()=>{
+  const cube = new Cube().move('F L')
+  const session = new Session()
+  for (const f of 'FRBLUD') {
+    session.observe([...face(cube.asString(),f)].map(c=>hsv(warm[c])))
+  }
+  assert.ok(session.live)
+  for (const t of [0,.5,.75,.85,.9,.95,1]) {
+    const {frame,reading} = indoorFrame(cube,{size:168,gap:.043,yaw:-.78*t,tilt:.55*t,roll:-.21*t})
+    const located = session.locate(reading.views.map(v=>({...v,samples:v.samples.map(hsv)})),reading.orientation)
+    assert.ok(distance(frame.basis,located.orientation)<.20,'incorrect pose during tilt at '+t)
+    for (const part of located.parts) {
+      const expected = face(cube.asString(),part.slot)
+      assert.ok(part.canonical.every((c,i)=>c==='?' || c===expected[i]),'shifted grid at '+t)
+    }
+    session.follow(located)
+  }
+})
+
+test('a small grid well outside the guide cannot pull the replica into the background',()=>{
+  const state = new Cube().asString()
+  const read = shift=>detect(cv,rasterize(cv,photograph(state,{size:104,shift})))
+  assert.equal(read([0,0]).views?.length,1)
+  assert.equal(read([-165,0]).missing,true)
 })

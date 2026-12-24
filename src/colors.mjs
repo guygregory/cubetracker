@@ -7,8 +7,12 @@ export function hsv([r,g,b]) {
   return [(60*h+360)%360, v ? d/v : 0, v]
 }
 
-export function label([h,s]) {
-  if (s < .28) return 'white'
+// Indoor light can tint all the white pieces cream. Keep the warm
+// extension narrow enough to exclude skin tones and saturated yellow.
+export const white = (h,s,v) => s<.28 || (v>=130 && h>=28 && h<58 && s<.46)
+
+export function label([h,s,v]) {
+  if (white(h,s,v)) return 'white'
   if (h < 14 || h > 315) return 'red'
   if (h < 40) return 'orange'
   if (h < 78) return 'yellow'
@@ -19,7 +23,9 @@ export function label([h,s]) {
 export function distance([h,s,v],[other,sat,value]) {
   const delta = Math.abs(h-other)
   const hue = Math.min(delta,360-delta)
-  if (Math.min(s,sat) < .28) return 100*Math.abs(s-sat) + Math.abs(v-value)/18
+  const neutral = white(h,s,v), reference = white(other,sat,value)
+  if (neutral !== reference) return 45+60*Math.abs(s-sat)
+  if (neutral) return 55*Math.abs(s-sat)+Math.abs(v-value)/18
   return Math.hypot(hue, 13*(s-sat), (v-value)/22)
 }
 
