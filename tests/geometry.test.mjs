@@ -43,6 +43,17 @@ test('solve a square-on view, two sides, or three faces at several distances',()
     assert.ok(solved,visible)
     assert.ok(distance(basis,solved.orientation)<.001)
     assert.ok(Math.abs(size/height-solved.size)<.0001)
+    if (visible==='FUR') {
+      const outline = views.map(({side,quad},i)=>({
+        side,quad:quad.map((p,j)=>j===[1,2,0][i] ? null : p)
+      }))
+      const fit = fitPose(cv,outline,width,height)
+      assert.ok(distance(basis,fit.orientation)<.001)
+      const [front,up,right] = fit.projected
+      assert.deepEqual(front.quad[1],up.quad[2])
+      assert.deepEqual(front.quad[1],right.quad[0])
+      assert.ok(front.quad[1].every((v,i)=>Math.abs(v-views[0].quad[1][i])<.01))
+    }
   }
 })
 test('smooth rotations stay rigid across a half turn',() => {

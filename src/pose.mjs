@@ -28,8 +28,13 @@ export function adjoining(front,other) {
 // along +Z with +Y down. Convert to the renderer's +Y up, +Z toward us.
 export function fitPose(cv,views,width,height) {
   const focal = width*1.18
-  const world = views.flatMap(v => corners[v.side])
-  const pixels = views.flatMap(v => v.quad)
+  // An outline can leave the common corner inside the image unmeasured.
+  // Only real image coordinates participate in the pose fit.
+  const world = [], pixels = []
+  for (const {side,quad} of views) for (const [i,p] of quad.entries()) if (p) {
+    world.push(corners[side][i])
+    pixels.push(p)
+  }
   const mats = []
   function own(m) { mats.push(m); return m }
   try {

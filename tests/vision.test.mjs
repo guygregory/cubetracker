@@ -5,11 +5,11 @@ import cv from '../vendor/opencv.js'
 import {detect} from '../src/detect.mjs'
 import {hsv, label} from '../src/colors.mjs'
 import {distance, multiply, rotationMatrix} from '../src/geometry.mjs'
-import {photograph, rasterize} from './frames.mjs'
+import {palette, photograph, rasterize} from './frames.mjs'
 
 globalThis.Cube=Cube
 const {Session} = await import('../src/session.mjs')
-const {face,pose} = await import('../src/model.mjs')
+const {face,pose,rotate} = await import('../src/model.mjs')
 const scramble = "R U F' L D2 B R' U R2 B' L F"
 const corner = {size:165,yaw:-.78,tilt:.55,roll:-.23}
 if (!cv.Mat) await new Promise(resolve=>{cv.onRuntimeInitialized=resolve})
@@ -152,6 +152,20 @@ test('a hidden center can be deduced without completing the scan of its face',()
   assert.equal(session.inferred[13],false)
 })
 
+test('one clear center anchors all three joined grids without inventing camera evidence',()=>{
+  const cube = new Cube().move(scramble)
+  const session = new Session()
+  const held = scan(session,cube,corner,[['R',4],['U',4]])
+  assert.equal(held.located.parts.length,3)
+  assert.equal(session.count,1)
+  assert.equal(session.observed.filter(Boolean).length,25)
+  assert.equal(session.samples[4],null)
+  assert.equal(session.samples[13],null)
+  scan(session,cube,corner)
+  assert.equal(session.count,3)
+  assert.deepEqual(session.centers,{U:'white',R:'red',F:'blue',D:'yellow',L:'orange',B:'green'})
+})
+
 // Cream whites, soft seams and large blocks of the same color made a
 // two-column strip compete with the full face as the cube moved slightly.
 const warm = {U:[219,185,137],R:[181,9,17],F:[20,57,99],D:[225,183,9],L:[203,64,7],B:[40,153,46]}
@@ -264,5 +278,34 @@ test('a white center with a logo and a blue column uses the entire mixed grid',(
     assert.ok(distance(frame.basis,reading.orientation)<.16)
     assert.deepEqual(reading.views[0].samples.map(c=>label(hsv(c))),
       ['white','red','blue','green','white','blue','green','orange','blue'])
+  }
+})
+
+test('the outside outline recovers narrow seams on two and three adjacent faces',()=>{
+  const sides = {F:'URFBUFBLF',R:'DLBDLUDLU',D:'UFRUFDLFL'}
+  const state = [...'URFDLB'].map(f=>sides[f] || '?'.repeat(9)).join('')
+  for (const [yaw,tilt,size,colors] of [
+    [-.57,-.08,130,palette],[-.57,-.08,166,warm],[-.74,-.53,166,warm]
+  ]) for (const roll of [-.12,.08]) {
+    const frame = photograph(state,{yaw,tilt,size,colors,roll,gap:.021})
+    const sticker = frame.polygons[10*frame.visible.indexOf('F')+5]
+    const center = sticker.points.reduce((p,q)=>p.map((x,k)=>x+q[k]/sticker.points.length),[0,0])
+    const image = rasterize(cv,frame)
+    const mat = cv.matFromImageData(image)
+    cv.circle(mat,new cv.Point(...center.map(Math.round)),Math.round(size*.051),new cv.Scalar(28,63,104,255),3)
+    cv.GaussianBlur(mat,mat,new cv.Size(7,7),1.16)
+    image.data.set(mat.data)
+    mat.delete()
+    const result = detect(cv,image)
+    assert.equal(result.views?.length,frame.visible.length)
+    const remaining = new Set(frame.visible)
+    for (const {samples,uncertain} of result.views) {
+      assert.ok(uncertain.length<=2)
+      const cells = samples.map(c=>label(hsv(c)))
+      const match = [...remaining].find(f=>[0,1,2,3].some(turns=>
+        rotate([...sides[f]],turns).every((c,i)=>uncertain.includes(i) || cells[i]===label(hsv(colors[c])))))
+      assert.ok(match,'grid covers a real face in the correct order')
+      remaining.delete(match)
+    }
   }
 })

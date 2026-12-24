@@ -211,9 +211,11 @@ export class Session {
           if (this.link?.[main.name]===slot) cost -= 2
         }
       }
-      // Two centers locate a covered third face. Its readable stickers
-      // still constrain the cube while the hidden ones remain unknown.
-      if (sensed.length===2) {
+      // During scanning a shared edge fixes the relative grids even if
+      // only one center is clear. The readable tiles constrain placement,
+      // while each masked center stays out of the evidence. During a
+      // layer turn require two centers to establish the body orientation.
+      if (sensed.length>=2 || (!this.tracker && this.count<6)) {
         for (const view of readings.filter(v=>v.bad.includes(4))) {
           const {slot,inverse} = mapping[view.side]
           parts.push({...view,slot,inverse,name:this.centers[slot],

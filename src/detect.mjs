@@ -13,7 +13,7 @@ const upright = q => {
   return q.slice(first).concat(q.slice(0,first))
 }
 
-function contours(cv,mask,lo,hi,solid=false) {
+function contours(cv,mask,lo,hi,solid=false,outlines) {
   const all = new cv.MatVector(), hierarchy = new cv.Mat()
   const polygon = new cv.Mat(), hull = new cv.Mat()
   const result = []
@@ -27,6 +27,19 @@ function contours(cv,mask,lo,hi,solid=false) {
         cv.convexHull(c,hull)
         if (cv.contourArea(hull) > a*(solid ? 1.3 : 1.15)) continue
         const perimeter = cv.arcLength(hull,true)
+        // Preserve the small bend where two faces meet. At larger
+        // angles, simplify rounded corners until six vertices remain.
+        if (outlines && a>lo*5) {
+          for (const tolerance of [.006,.008,.011,.016,.026]) {
+            cv.approxPolyDP(hull,polygon,tolerance*perimeter,true)
+            if (polygon.rows<6) break
+            if (polygon.rows===6) {
+              const pts = polygon.data32S
+              outlines.push(Array.from({length:6},(_,j)=>[pts[2*j],pts[2*j+1]]))
+              break
+            }
+          }
+        }
         cv.approxPolyDP(hull,polygon,.04*perimeter,true)
         if (polygon.rows !== 4) continue
         const coords = polygon.data32S
@@ -238,6 +251,30 @@ function divided({width,height,data},q) {
   return true
 }
 
+// With two faces, the shared edge joins one of three opposite pairs of
+// outline vertices. With three faces, every other vertex connects to a
+// common interior corner. Fit both possible triples. The interior point
+// is an output of the 3D fit and never an assumed center of the outline.
+function outlinePlanes(cv,image,outline) {
+  let best = [], quality = 0
+  for (let i=0;i<3;i++) {
+    const [a,b,c,d,e,f] = outline.map((_,j)=>outline[(i+j)%6])
+    const groups = [[{side:'F',quad:[a,b,e,f]},{side:'R',quad:[b,c,d,e]}]]
+    if (i<2) groups.push([{side:'F',quad:[a,null,e,f]},
+      {side:'U',quad:[b,c,null,a]},{side:'R',quad:[null,c,d,e]}])
+    for (const group of groups) {
+      if (group.length<=quality) continue
+      const pose = fitPose(cv,group,image.width,image.height)
+      if (!pose || pose.residual>.055) continue
+      const score = group.length-pose.residual*8
+      if (score<=quality || !pose.projected.every(v=>supportedView(image,v))) continue
+      quality = score
+      best = pose.projected.map(v=>({quad:upright(v.quad),score:8}))
+    }
+  }
+  return best
+}
+
 // On a solved stickerless cube the outer color boundary is often clearer
 // than the seams. Find each color separately, including away from the image
 // center. A plain colored rectangle does not have recessed intersections.
@@ -262,7 +299,7 @@ function solidPlanes(cv,image,own,strips) {
     regions[i]=group
     counts[group]++
   }
-  const planes = []
+  const planes = [], outlines = []
   // The combined silhouette can recover a mixed face whose individual
   // colors only form narrow rectangles or L shapes.
   for (let group=0;group<counts.length;group++) {
@@ -270,7 +307,7 @@ function solidPlanes(cv,image,own,strips) {
     const dest = mask.data
     for (let i=0;i<dest.length;i++) dest[i] = (group ? regions[i]===group : regions[i]) ? 255 : 0
     cv.morphologyEx(mask,mask,cv.MORPH_CLOSE,kernel)
-    for (const {q} of contours(cv,mask,h*h*.009,h*h*1.12,true)) {
+    for (const {q} of contours(cv,mask,h*h*.009,h*h*1.12,true,!group && outlines)) {
       if (group && strips.length<48) strips.push(q)
       if (!acceptable(q,image)) continue
       if (!group) {
@@ -286,6 +323,7 @@ function solidPlanes(cv,image,own,strips) {
       if (gaps>=2 && divided(image,q)) planes.push({quad:q,score:3+gaps,weak:gaps<3})
     }
   }
+  for (const outline of outlines) planes.push(...outlinePlanes(cv,image,outline))
   // After a turn, one color can fill a whole row and another the other
   // two rows. Join these only if the seam lies at a projected third and
   // the resulting face still has the recessed 3×3 grid intersections.
@@ -385,12 +423,12 @@ function read(image,{side,quad}) {
 // A predicted square needs independent pixel evidence. In particular, a
 // single narrow band cannot explain a whole cube unless the larger side
 // its tilt implies also has a real 3x3 pattern in the expected place.
-function neighborView(image,neighbor,measured) {
-  const {quad} = neighbor
-  if (!acceptable(quad,image) || junctions(image,quad)<(measured>1 ? 2 : 3) ||
+function supportedView(image,view,paired=false) {
+  const {quad} = view
+  if (!acceptable(quad,image) || junctions(image,quad)<(paired ? 2 : 3) ||
       !divided(image,quad)) return
-  const extra = read(image,neighbor)
-  if (extra.uncertain.length<=(measured>1 ? 3 : 2)) return extra
+  const extra = read(image,view)
+  if (extra.uncertain.length<=(paired ? 3 : 2)) return extra
 }
 
 export function detect(cv,image) {
@@ -453,7 +491,7 @@ export function detect(cv,image) {
           boundary(image,n.quad,'URDL'.indexOf(n.side))===0)) continue
         let support
         if (views.length===1 && !pose.projected[0].dominant) {
-          support = pose.neighbors.filter(n=>n.dominant).map(n=>neighborView(image,n,1)).find(Boolean)
+          support = pose.neighbors.filter(n=>n.dominant).map(n=>supportedView(image,n)).find(Boolean)
           if (!support) continue
         }
         best = {views,pose,support}
@@ -471,7 +509,7 @@ export function detect(cv,image) {
     if (support) views.push(support)
     for (const neighbor of pose.neighbors) {
       if (views.length===3 || neighbor.side===support?.side) continue
-      const extra = neighborView(image,neighbor,measured)
+      const extra = supportedView(image,neighbor,measured>1)
       if (extra) views.push(extra)
     }
     return {views,orientation:pose.orientation,size:pose.size,focal:pose.focal,center:pose.center,lens:pose.lens}
