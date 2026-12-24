@@ -11,14 +11,26 @@ sample.width = sample.height = 360
 const ctx = sample.getContext('2d',{willReadFrequently:true})
 const demo = ['white','red','blue','yellow','orange','green'].flatMap(c => Array(9).fill(c))
 const initial = $('instruction').textContent
+const mobile = matchMedia('(max-width: 740px)')
+const intro = document.querySelector('.intro')
+const panels = document.querySelector('.panels')
 let session = new Session()
 let rear = false
 let stream, worker, lastDevice, fallback, timer
 let busy = false
-let steady = '', since = 0, accepted = ''
-for (let i=0; i<9; i++) $('marks').append(document.createElement('span'))
+let steady = '', since = 0, lastSeen = 0, accepted = ''
+for (let i=0; i<9; i++) $('marks').append(document.createElementNS('http://www.w3.org/2000/svg','polygon'))
+
+function positionInstructions() {
+  // Keep the current step next to the camera even when scrolled to the replica.
+  const inPanel = mobile.matches && !!stream
+  if (inPanel && intro.previousElementSibling !== $('screen')) $('screen').after(intro)
+  if (!inPanel && intro.nextElementSibling !== panels) panels.before(intro)
+}
+mobile.addEventListener('change',positionInstructions)
 
 function refresh() {
+  positionInstructions()
   const {live,count,review,ask} = session
   $('title').textContent = !stream && count ? 'Camera paused' : review.length ? 'Recheck your cube' : live ? 'Live tracking' : 'Scan your cube'
   $('instruction').textContent = stream ? session.instruction($('flip').checked) :
@@ -39,27 +51,41 @@ function refresh() {
 }
 
 function hint(text='', bad=[]) {
-  $('hint').hidden = !text
-  $('hint').textContent = text
+  if ($('hint').textContent !== text) {
+    $('hint').hidden = !text
+    $('hint').textContent = text
+  }
   Array.from($('marks').children).forEach((el,i) => el.classList.toggle('bad',bad.includes(i)))
 }
 
-function receive({samples,uncertain,missing}) {
+function receive({samples,uncertain,vertices,missing}) {
+  // Small shifts can briefly hide a thin seam. Bridge a short detection
+  // gap, but never count a missing or uncertain frame as a reading.
+  const now = performance.now()
+  if (missing && steady && now-lastSeen < 230) return
+  $('guide').classList.toggle('detected',!missing)
+  // The SVG uses the worker's 360 px crop, including its 36 px margin.
+  // Mirroring the preview transforms both the guide and the video together.
+  if (vertices) Array.from($('marks').children).forEach((el,i) => {
+    const p = i+Math.floor(i/3)
+    el.setAttribute('points',[p,p+1,p+5,p+4].map(k => vertices[k].join(',')).join(' '))
+  })
   if (missing || uncertain.length) {
     steady = ''
-    if (missing) hint('Fit one face inside the guide')
-    else hint('Tilt slightly to clear the highlighted squares',uncertain)
+    if (missing) hint('Center one face inside the guide')
+    else hint('Uncover the marked squares or tilt slightly',uncertain)
     return
   }
   const colors = samples.map(hsv)
   const signature = colors.map(label).join('/')
+  lastSeen = now
   if (steady !== signature) {
     steady = signature
-    since = performance.now()
+    since = now
     hint('Hold steady…')
     return
   }
-  if (performance.now()-since < (session.live ? 230 : 460)) return
+  if (now-since < (session.live ? 230 : 460)) return
   if (accepted === signature) {
     if ($('hint').textContent === 'Hold steady…') hint()
     return
@@ -74,9 +100,9 @@ function receive({samples,uncertain,missing}) {
   if (result.invalid || result.recover) {
     accepted = ''
     steady = ''
-    hint('Check the center colors shown above')
+    hint('Check the requested center color')
   } else if (result.wrongFace || result.duplicate) {
-    hint(result.duplicate ? 'Already scanned · Rotate to the next face' : 'Follow the direction above')
+    hint(result.duplicate ? 'Already scanned · Rotate to the next face' : 'Check the requested face')
   } else if (result.ask) {
     hint(`Show the ${session.names[result.ask]} center`)
   } else {
@@ -111,6 +137,7 @@ function stop() {
   video.srcObject = null
   accepted = steady = ''
   $('screen').classList.remove('active')
+  $('guide').classList.remove('detected')
   $('overlay').hidden = false
   $('stop').hidden = true
   $('start').querySelector('span').textContent = 'Start camera'

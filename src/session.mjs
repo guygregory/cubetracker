@@ -26,7 +26,7 @@ export class Session {
     if (!this.count) return 'Fit one face inside the guide. Hold it steady without twisting any layers.'
     if (this.count < 4) {
       const direction = mirrored ? 'right' : 'left'
-      return `Rotate the whole cube so this face moves to the ${direction} in the preview. Keep the same face on top.`
+      return `Rotate the whole cube so the ${this.names[this.current]} center moves ${direction} in the preview. Keep the same face on top.`
     }
     if (this.returnFront) return `Rotate once more to show the original ${this.names.F} center. Keep the same face on top.`
     if (this.count === 4) return `Tilt the top toward the camera. Keep the ${this.names.F} side below it.`

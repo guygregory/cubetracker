@@ -47,7 +47,10 @@
         <div class="screen" id="screen">
           <div id="preview">
             <video playsinline muted autoplay></video>
-            <div id="guide"><i></i><i></i><i></i><i></i><div id="marks"></div></div>
+            <div id="guide" aria-hidden="true">
+              <i></i><i></i><i></i><i></i>
+              <svg id="marks" viewBox="36 36 288 288"></svg>
+            </div>
           </div>
           <div id="overlay">
             <p id="error" role="alert"></p>

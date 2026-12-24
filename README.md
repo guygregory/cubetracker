@@ -4,7 +4,7 @@
 
 ## Use
 
-1. Allow camera access. Choose a camera and fit a single face squarely inside the guide. Use even light, with visible gaps between stickers. Keep the layers still throughout the scan.
+1. Allow camera access. Choose a camera and center one face inside the guide. Keep all nine squares visible in even light. The grid follows the face when detected. If a square is highlighted, move your fingers clear or tilt slightly to reduce glare.
 2. Starting with any face, rotate the whole cube in the direction shown in the preview. The direction cue adjusts when you mirror the preview. Keep the top fixed. Repeat for all four sides, then return to the first face. Tilt to show the top, then the bottom. Follow the on-screen center colors.
 3. Tracking begins after the six faces form a legal position. Turn one layer at a time, pausing to show a steady face. The tracker holds the last confirmed state while a turn is hidden. Show another face to reveal the change.
 4. If prompted, show the requested center with the specified neighbor above it. Keep the layers still during recovery. Use **Reset scan** to start over.
@@ -37,7 +37,7 @@ The browser first denies camera access, then grants it for the tested origin. It
 
 ## Implementation and limits
 
-- The vision worker detects square contours and fits a perspective transform to the aligned grid. It samples nine patches, avoiding the printed logo in the middle of the center sticker. It rejects high variation or darkness, then compares HSV colors against the six scanned centers. The initial prompts assume standard white/yellow, red/orange and blue/green opposite pairs.
+- The vision worker fits a perspective transform to detected tiles at the observed scale. For solid stickerless faces with faint seams, it can also find the colored boundary and check for recessed intersections. It samples nine patches around the tile centers, avoiding the printed logo on the middle tile. It flags high variation or darkness, then compares HSV colors against the six scanned centers. The initial prompts assume standard white/yellow, red/orange and blue/green opposite pairs.
 - Cube.js models moves and rotations. Validation checks sticker counts, unique pieces, orientation sums and permutation parity. Tracking tries unchanged positions, single turns including middle slices, then up to two missed turns. Ambiguity can trigger another directed view or a fresh scan.
 - A single view cannot always distinguish a face turn from a whole-cube roll, or determine what happened out of sight. If a simple tilt reveals a likely hidden turn, the replica can preview the change while **Checking**. An aligned side view confirms or corrects the estimate. Fast turns, glare, low contrast seams, unusual colors or a covered center can cause missed or incorrect readings.
 
