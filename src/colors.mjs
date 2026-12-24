@@ -11,11 +11,15 @@ export function hsv([r,g,b]) {
 // extension narrow enough to exclude skin tones and saturated yellow.
 export const white = (h,s,v) => s<.28 || (v>=130 && h>=28 && h<58 && s<.46)
 
+// Fluorescent yellow plastic can look lime on a phone. Split yellow
+// and green halfway between their nominal hues (60 and 120 degrees).
+export const yellowLimit = 90
+
 export function label([h,s,v]) {
   if (white(h,s,v)) return 'white'
   if (h < 14 || h > 315) return 'red'
   if (h < 40) return 'orange'
-  if (h < 78) return 'yellow'
+  if (h < yellowLimit) return 'yellow'
   if (h < 175) return 'green'
   return 'blue'
 }

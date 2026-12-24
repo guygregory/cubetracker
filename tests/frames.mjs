@@ -29,8 +29,8 @@ export function photograph(state,{width=460,height=360,size=170,yaw=0,tilt=0,rol
   return {polygons,basis,visible,width,height,size}
 }
 
-export function rasterize(cv,{polygons,width,height}) {
-  const mat = new cv.Mat(height,width,cv.CV_8UC4,new cv.Scalar(95,87,79,255))
+export function rasterize(cv,{polygons,width,height},background=[95,87,79]) {
+  const mat = new cv.Mat(height,width,cv.CV_8UC4,new cv.Scalar(...background,255))
   try {
     for (const {points,color} of polygons) {
       const poly = cv.matFromArray(points.length,1,cv.CV_32SC2,points.flat().map(v=>Math.round(v*16)))

@@ -158,7 +158,7 @@ try {
   const checkFace = async f => {
     const names = {U:'white',R:'red',F:'blue',D:'yellow',L:'orange',B:'green'}
     const expected = [...grid(f)].map(c => names[c]).join(', ')
-    await page.waitForFunction(s => document.querySelector('canvas').getAttribute('aria-label').endsWith(s),expected)
+    await page.waitForFunction(s => document.querySelector('#replica').getAttribute('aria-label').endsWith(s),expected)
   }
   await page.evaluate(() => window.paint('plain'))
   await wait('#hint','inside the guide')
@@ -173,7 +173,7 @@ try {
   assert.ok(await page.isVisible('#inferred'))
   assert.equal(await page.innerText('#inferred'),'1 inferred')
   await page.click('#rear')
-  const rear = await page.locator('canvas').getAttribute('aria-label')
+  const rear = await page.locator('#replica').getAttribute('aria-label')
   assert.equal(rear.split('Facing you: ')[1].split(', ')[4],'green')
   await page.click('#front')
   await page.selectOption('#camera','Two')
@@ -312,7 +312,7 @@ try {
   await wait('#caption','1 face in view')
   // Measure the painted silhouette in the replica canvas. Require its size
   // to follow the camera even when the sticker colors never change.
-  const width = async () => page.locator('canvas').evaluate(el=>{
+  const width = async () => page.locator('#replica').evaluate(el=>{
     const ctx = el.getContext('2d')
     const pixels = ctx.getImageData(0,0,el.width,el.height).data
     let min=el.width, max=0
@@ -337,7 +337,7 @@ try {
   // Record the actual painted intermediate frames. A polling selector
   // can miss the entire quarter turn between two of its retries.
   await page.evaluate(()=>{
-    const canvas = document.querySelector('canvas')
+    const canvas = document.querySelector('#replica')
     const ctx = canvas.getContext('2d')
     window.animation = {steps:[],done:false}
     const record = () => {
@@ -376,6 +376,7 @@ try {
   await wait('#count','1')
   const screen = await page.locator('#preview').boundingBox()
   const video = await page.locator('video').boundingBox()
+  assert.deepEqual(await page.locator('#feed').boundingBox(),screen)
   assert.ok(Math.abs(video.width-screen.width)<.1)
   assert.ok(Math.abs(video.width/video.height-.75)<.001)
   for (const flip of [false,true]) {
@@ -385,17 +386,70 @@ try {
     const projectedX = video.x+video.width*(flip ? 1-x/720 : x/720)
     assert.ok(Math.abs(projectedX-tile.x-(flip ? tile.width : 0))<4)
     assert.ok(Math.abs(video.y+video.height*y/960-tile.y)<4)
+    // Check the actual preview pixels too. Even if a phone letterboxes
+    // its native video, a blue tile must fill the projected guide.
+    const rgb = await page.locator('#feed').evaluate((el,{tile,flip})=>{
+      const box = el.getBoundingClientRect()
+      const u = (tile.x+tile.width/2-box.x)/box.width
+      const v = (tile.y+tile.height/2-box.y)/box.height
+      return [...el.getContext('2d').getImageData(el.width*(flip ? 1-u : u),el.height*v,1,1).data]
+    },{tile,flip})
+    assert.ok(rgb[2]>170 && rgb[0]<50)
   }
-  const held = await page.locator('canvas').getAttribute('aria-label')
+  const held = await page.locator('#replica').getAttribute('aria-label')
   await paint(camera(portrait))
   await wait('h1','Recheck scan')
   await wait('#hint','Tilt to include')
-  assert.equal(await page.locator('canvas').getAttribute('aria-label'),held)
+  assert.equal(await page.locator('#replica').getAttribute('aria-label'),held)
   await paint(camera({...portrait,yaw:-.64,shift:[0,0]}))
   await wait('#count','2')
   await checkFace('F')
   await wait('h1','Scan your cube')
   console.log('PASS portrait crop, mirrored grid, inferred centers and verified replacement of an incorrect solid face')
+
+  // Two full faces plus two partial ones. The same yellow edge must be
+  // correctable while the red corner is still covered, without a reset.
+  await paint({polygons:[]})
+  await page.click('#restart')
+  await page.click('#confirm button[value=reset]')
+  const codes = {W:'U',Y:'D',B:'F',G:'B',O:'L',R:'R'}
+  const clipFace = async (grid,covered) => {
+    const cells = [...grid].map(c=>codes[c]).join('')
+    const frame = photograph('U'.repeat(18)+cells+'U'.repeat(27),portrait)
+    if (covered!==undefined) frame.polygons[covered+1].color = [173,102,76]
+    await paint(frame)
+  }
+  const facing = colors => page.waitForFunction(s=>document.querySelector('#replica')
+    .getAttribute('aria-label').endsWith(s),colors)
+  await clipFace('BOGGYBGRB')
+  await wait('#count','1')
+  await clipFace('RRGWOYWOY')
+  await wait('#count','2')
+  await clipFace('YOOBWGBRW',1)
+  await facing('yellow, blank, orange, blue, white, green, blue, red, white')
+  await clipFace('WBRWBGRGG',2)
+  await facing('white, blue, red, white, blue, green, red, green, green')
+  assert.equal(await page.innerText('#inferred'),'12 inferred')
+  await clipFace('WBRWBYRGG',2)
+  await page.waitForFunction(()=>{
+    const checking = document.querySelector('#marks .checking')?.getBoundingClientRect()
+    const covered = document.querySelector('#marks .bad')?.getBoundingClientRect()
+    return checking && covered && checking.y>covered.y && Math.abs(checking.x-covered.x)<5
+  })
+  await facing('white, blue, red, white, blue, yellow, red, green, green')
+  await wait('#hint','Sticker corrected to yellow')
+  assert.equal(await page.innerText('#count'),'2')
+  assert.equal(await page.innerText('#inferred'),'11 inferred')
+  await clipFace('WBRWBYRGG')
+  await wait('#count','3')
+  await clipFace('YWWORYYRB')
+  await wait('#count','4')
+  await clipFace('YOOBWGBRW')
+  await wait('#count','5')
+  await clipFace('OBOGGWRYO')
+  await wait('h1','Live tracking')
+  await checkLayout()
+  console.log('PASS one disputed edge corrected with the corner hidden, then all six faces confirmed')
   await page.click('#stop')
   assert.ok(await page.isVisible('main > .intro'))
   assert.deepEqual(errors,[])

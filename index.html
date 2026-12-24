@@ -47,6 +47,7 @@
         <div class="screen" id="screen">
           <div id="preview">
             <video playsinline muted autoplay></video>
+            <canvas id="feed" aria-hidden="true"></canvas>
             <div id="guide" aria-hidden="true">
               <i></i><i></i><i></i><i></i>
             </div>
@@ -73,7 +74,7 @@
           </div>
         </div>
         <div class="screen replica">
-          <canvas width="960" height="960" aria-label="Example of a solved cube" role="img"></canvas>
+          <canvas id="replica" width="960" height="960" aria-label="Example of a solved cube" role="img"></canvas>
           <span id="inferred" hidden>Inferred</span>
         </div>
         <div class="foot"><span id="status">Preview</span><span id="caption">Waiting for first face</span></div>
@@ -88,7 +89,8 @@
       <ol>
         <li><b>Center the cube</b>Allow camera access. Hold the cube in even light. Angle it slightly so the camera can see two or three faces together.</li>
         <li><b>Rotate the whole cube</b>Hold each view steady for a moment. Keep a familiar edge visible as you turn. The guides follow each face and the replica follows its angle and size.</li>
-        <li><b>Confirm inferred colors</b>A small ring marks a color the cube rules determine. Show those squares to confirm them. Uncover any highlighted squares and keep the layers still until all six faces are scanned.</li>
+        <li><b>Confirm inferred colors</b>A small ring marks a color the cube rules determine. Show those squares to confirm them. Keep the layers still until all six faces are scanned.</li>
+        <li><b>Correct a color</b>Show that face again. Hold still for about a second while the app checks the square with a dashed outline. Uncover any squares marked in amber.</li>
         <li><b>Follow your turns</b>Turn one layer at a time, pausing between turns. Show another side to reveal a hidden turn. If asked, show the indicated center color.</li>
       </ol>
       <p>Front faces the camera. Rear shows the opposite side. Mirroring only flips the camera preview.</p>

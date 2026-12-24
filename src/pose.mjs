@@ -42,7 +42,12 @@ export function fitPose(cv,views,width,height) {
     const object = own(cv.matFromArray(world.length,1,cv.CV_64FC3,world.flat()))
     const image = own(cv.matFromArray(pixels.length,1,cv.CV_64FC2,pixels.flat()))
     const rv = own(new cv.Mat()), tv = own(new cv.Mat()), rotation = own(new cv.Mat())
-    if (!cv.solvePnP(object,image,camera,own(new cv.Mat()),rv,tv,false,cv.SOLVEPNP_ITERATIVE)) return
+    const distortion = own(new cv.Mat())
+    // A pair missing one end of its shared edge has only five distinct
+    // corners. The iterative solver needs a starting pose in that case.
+    const partial = views.length===2 && pixels.length===6
+    if (partial && !cv.solvePnP(object,image,camera,distortion,rv,tv,false,cv.SOLVEPNP_EPNP)) return
+    if (!cv.solvePnP(object,image,camera,distortion,rv,tv,partial,cv.SOLVEPNP_ITERATIVE)) return
     cv.Rodrigues(rv,rotation)
     const [x,y,z] = tv.data64F
     const m = rotation.data64F

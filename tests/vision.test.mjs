@@ -214,6 +214,39 @@ test('warm light and a center logo still yield the correct six-face position',()
   }
 })
 
+const bright = {W:[217,226,221],Y:[139,221,0],O:[253,88,3],R:[232,5,25],G:[0,202,65],B:[6,87,208]}
+function tabletop(state,options) {
+  const frame = photograph(state,{colors:bright,shift:[-20,-10],...options})
+  const image = rasterize(cv,frame,[113,72,35])
+  const mat = cv.matFromImageData(image)
+  cv.GaussianBlur(mat,mat,new cv.Size(7,7),1.28)
+  image.data.set(mat.data)
+  mat.delete()
+  return detect(cv,image).views
+}
+
+test('lime-tinted yellow and green remain distinct on a small cube against dark wood',()=>{
+  assert.equal(label(hsv(bright.Y)),'yellow')
+  assert.equal(label([111,.83,164]),'green')
+  for (const grid of ['WBRWBYRGG','RRGWOYWOY','YOOBWGBRW']) {
+    const views=tabletop('W'.repeat(18)+grid+'W'.repeat(27),{size:169,gap:.018,roll:-.04})
+    assert.equal(views?.length,1)
+    assert.deepEqual(views[0].uncertain,[])
+    assert.equal(views[0].samples.map(c=>label(hsv(c))[0].toUpperCase()).join(''),grid)
+  }
+})
+
+test('a shallow tilt can align one end of the shared edge with the silhouette',()=>{
+  const state = 'BRGBYGGOB'+'YWWORYYRB'+'WBRWBYRGG'+'YOOBWGBRW'+'WWROORYYG'+'OBOGGWRYO'
+  for (const roll of [-.15,-.04,.025,.1]) {
+    const views=tabletop(state,{size:181,yaw:-.79,tilt:-.20,roll,gap:.018})
+    assert.equal(views?.length,2)
+    const grids = views.map(v=>v.samples.map(c=>label(hsv(c))[0].toUpperCase()).join(''))
+    assert.deepEqual(grids.sort(),['WBRWBYRGG','YWWORYYRB'])
+    assert.ok(views.every(v=>!v.uncertain.length))
+  }
+})
+
 test('a tilt from two blue columns to a corner does not slide the grid onto a neighbor',()=>{
   const cube = new Cube().move('F L')
   const session = new Session()

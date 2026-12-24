@@ -94,6 +94,7 @@ select {
 #screen { background: radial-gradient(ellipse at center,#25334c,#121c2e 86%); color: white }
 #preview, #overlay, #marks { position: absolute; inset: 0 }
 video { position: absolute; top: 50%; left: 50%; width: 100%; height: 100%; transform: translate(-50%,-50%) }
+#screen:not(.active) #feed { display: none }
 #preview.flipped { transform: scaleX(-1) }
 #guide {
   position: absolute;
@@ -114,6 +115,7 @@ video { position: absolute; top: 50%; left: 50%; width: 100%; height: 100%; tran
 .active #guide.detected { opacity: .32 }
 #marks polygon { fill: #ffab2200 }
 #marks .bad { fill: #ffab222b; stroke: #ffbd34; stroke-width: 3 }
+#marks .checking { stroke: white; stroke-width: 4; stroke-dasharray: 8 5; filter: drop-shadow(0 1px 1px #13223e) }
 @media (prefers-reduced-motion: no-preference) {
   .active #guide { transition: opacity .24s ease }
   #marks polygon { transition: fill .15s, stroke .15s, stroke-width .15s }

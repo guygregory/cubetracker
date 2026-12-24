@@ -9,6 +9,8 @@ const reindex = (grid,indices) => indices.map(i=>grid[i])
 const readable = part => !part.bad.length
 const offset = f => 9*faces.indexOf(f)
 const labels = samples => samples.map(s=>s && label(s))
+const centerSupport = parts => parts.filter(p=>!(p.bad || p.uncertain || []).includes(4)).length>1 ? 6 : 7
+const rolls = [0,1,2,3].map(turn=>rotate([0,1,2,3,4,5,6,7,8],turn))
 
 // A square-on face seen without an adjoining edge has four possible rolls.
 // Only accept a correction if there is exactly one legal 54-sticker result.
@@ -52,6 +54,8 @@ export class Session {
     this.joined = new Set()
     this.tracker = null
     this.ask = null
+    this.check = null
+    this.deferred = null
   }
 
   get count() { return Object.keys(this.scans).length }
@@ -70,17 +74,17 @@ export class Session {
 
   // Stage every visible plane together. A prediction is never a sample,
   // and even a clear reading cannot overwrite a scanned face in passing.
-  stage(parts,base=this.samples) {
+  stage(parts,base=this.samples,omit=-1) {
     const next = base.slice()
     for (const part of parts) {
       const start = offset(part.slot)
-      const replace = this.review.includes(part.slot) && readable(part)
+      const replace = omit<0 && this.review.includes(part.slot) && readable(part)
       for (let i=0;i<9;i++) {
         const c = part.canonical[i]
         if (c==='?') continue
-        if (next[start+i] && !replace) {
-          if (label(next[start+i])!==c) return
-          continue
+        if (next[start+i]) {
+          if (label(next[start+i])===c) continue
+          if (!replace && start+i!==omit) return
         }
         next[start+i] = part.ordered[i]
       }
@@ -90,16 +94,16 @@ export class Session {
 
   // A lone face can have several possible locations and rolls. Rank by
   // camera continuity, then discard placements with no legal completion.
-  fits(parts) {
+  fits(parts,omit=-1) {
     if (!this.proof && parts.length===1) return true
-    const key = parts.map(p=>p.slot+p.canonical.join('/')).join('|')
+    const key = omit+':'+parts.map(p=>p.slot+p.canonical.join('/')).join('|')
     if (this.placements.has(key)) return this.placements.get(key)
     let ok = true
-    if (this.proof && !this.review.length) {
+    if (omit<0 && this.proof && !this.review.length) {
       ok = parts.every(p=>p.canonical.every((c,i)=>c==='?' || this.proof.allows(offset(p.slot)+i,c)))
     }
     if (ok) {
-      const staged = this.stage(parts)
+      const staged = this.stage(parts,this.samples,omit)
       ok = !!staged && !!inferCube(labels(staged),true)
     }
     if (this.placements.size>=64) this.placements.clear()
@@ -107,17 +111,77 @@ export class Session {
     return ok
   }
 
+  // A re-read can disagree with one measured sticker while the rest of
+  // the grid still identifies the face and its roll. Only relax that one
+  // sample. All the other old and new readings must fit a physical cube.
+  correction({parts},center) {
+    let change
+    for (const {slot,canonical} of parts) {
+      let matches = 0
+      for (const [i,color] of canonical.entries()) {
+        const index = offset(slot)+i
+        const saved = this.observed[index]
+        if (!saved || color==='?') continue
+        if (saved===color) { matches++; continue }
+        if (change || (i===4 && slot!==center)) return
+        change = {index,color,slot,tile:i}
+      }
+      if (change?.slot===slot && matches<(center ? centerSupport(parts) : 4)) return
+    }
+    if (center && change?.index!==offset(center)+4) return
+    if (change && this.fits(parts,change.index)) return change
+  }
+
+  // A misread center can make the same pattern look like a new face.
+  // Require a strong match around it and keep anchored opposites fixed.
+  // For an isolated face, compare all four rolls because its estimated
+  // location may also depend on the incorrect sticker.
+  *disputes(views,loose=false) {
+    const measured = faces.filter(f=>this.observed[offset(f)+4])
+    for (const view of views) {
+      if (view.uncertain?.includes(4)) continue
+      const cells = view.samples.map(label)
+      const owner = measured.find(f=>this.observed[offset(f)+4]===cells[4])
+      if (owner && !loose) continue
+      const required = owner ? 4 : centerSupport(views)
+      for (const i of view.uncertain || []) cells[i]='?'
+      for (const f of owner ? [owner] : measured) {
+        if (loose && !this.isolated.has(f)) continue
+        if (!owner && !loose && measured.includes(oppositeSlot[f])) continue
+        const saved = face(this.observed,f)
+        for (const order of rolls) {
+          let i = -1, matches = 0
+          for (const [j,color] of cells.entries()) {
+            const prior = saved[order[j]]
+            if (!prior || color==='?') continue
+            if (prior===color) matches++
+            else if (i<0) i=j
+            else { i=-1; break }
+          }
+          if (i<0 || matches<required) continue
+          yield {f,index:offset(f)+order[i],side:view.side,i,color:cells[i],sample:view.samples[i]}
+          if (!owner) break
+        }
+      }
+    }
+  }
+
   instruction(mirrored) {
     if (this.review.length) {
       const f = this.review[0]
       if (!this.tracker && this.count<6) {
-        const name = this.names[f] || this.recheckNames[f]
+        const name = this.observed[offset(f)+4] || this.recheckNames[f] || this.centers[f]
         return `Show the ${name} center again with a neighboring face.`
       }
       return `Show the ${this.names[f]} center with ${this.names[top[f]]} on top. Hold all layers still.`
     }
     if (this.ask) return `Show the ${this.names[this.ask]} center with ${this.names[top[this.ask]]} on top to check the last turn.`
     if (this.live) return 'Turn one layer at a time. Keep two faces visible when you can.'
+    const center = this.observed[offset(this.current)+4]
+    if (center && !this.scans[this.current]) {
+      const left = face(this.observed,this.current).filter(c=>!c).length
+      return `Show the ${left===1 ? 'last square' : 'remaining '+left+' squares'} on the ${center} face.`
+    }
     if (!this.count) return 'Show one, two or three faces. Keep the layers still.'
     if (this.count===5) {
       const last = faces.find(f=>!this.names[f])
@@ -141,8 +205,38 @@ export class Session {
   locate(views,basis=identity) {
     const candidates = this.candidates(views,basis)
     if (this.tracker || this.count===6) return candidates[0] || null
+    if (this.proof) for (const {f} of this.disputes(views)) {
+      for (const frame of this.candidates(views,basis,false,f)) {
+        const correction = this.correction(frame,f)
+        if (correction) return {...frame,correction}
+      }
+    }
     const compatible = candidates.find(p=>this.fits(p.parts))
-    if (compatible) return compatible
+    if (compatible) {
+      // An unfinished face in the review queue still needs two matching
+      // readings, even when the second view happens to uncover every tile.
+      const correction = this.review.length && this.correction(compatible)
+      if (correction && (!this.scans[correction.slot] || this.deferred?.indices.includes(correction.index)))
+        return {...compatible,correction}
+      return compatible
+    }
+    if (this.proof) for (const frame of candidates) {
+      const correction = this.correction(frame)
+      if (correction) return {...frame,correction}
+    }
+    if (this.isolated.size && !this.review.length) {
+      for (const change of this.disputes(views,true)) {
+        // Prefer a legal relocation that preserves every color, unless
+        // this would record the same ring twice with different centers.
+        if (change.index%9!==4 && this.rearrange({views,basis})) break
+        const repair = this.rearrange({views,basis},change)
+        if (!repair) continue
+        const part = repair.frame.parts.find(p=>p.side===change.side)
+        const correction = {index:change.index,color:change.color,
+          slot:part.slot,tile:part.inverse.indexOf(change.i)}
+        return {...repair.frame,repair,correction}
+      }
+    }
     // A new pair may contradict even the center placement of a lone
     // face. Keep the original camera readings for a settled recheck.
     const fallback = candidates[0] || (this.isolated.size && !this.review.length &&
@@ -150,7 +244,7 @@ export class Session {
     return fallback ? {...fallback,conflict:true,views,basis} : null
   }
 
-  candidates(views,basis,relax=false) {
+  candidates(views,basis,relax=false,reconsider) {
     const refs = this.refs
     const readings = views.map(v => {
       let bad = v.uncertain || []
@@ -168,9 +262,16 @@ export class Session {
     const sensed = readings.filter(v => !v.bad.includes(4))
     if (!sensed.length) return []
 
+    // Partial faces also have a measured center and a sticker pattern.
+    // Ignoring them here can put the re-read on a different side or roll.
     const fixed = {...this.names}
+    if (!this.tracker) for (const f of faces) {
+      const center = this.observed[offset(f)+4]
+      if (center) fixed[f]=center
+    }
+    const known = Object.fromEntries(Object.entries(fixed).map(([f,n])=>[n,f]))
+    if (reconsider) delete fixed[reconsider]
     if (relax) for (const f of this.isolated) delete fixed[f]
-    const known = Object.fromEntries(Object.entries(this.names).map(([f,n])=>[n,f]))
     const next = scanOrder.find(f => !this.names[f])
     const main = sensed[0]
     const candidates = []
@@ -189,9 +290,9 @@ export class Session {
         slots[slot]=name
         if (relax && known[name] && known[name]!==slot) cost += 2
         const canonical = reindex(cells,inverse)
-        const stored = this.tracker ? [...face(this.tracker.view.state,slot)] : this.scans[slot]?.map(label)
-        if (stored && !this.review.length && (!relax || this.names[slot]===name)) {
-          const mismatches = canonical.filter((c,i)=>c!=='?' && c!==stored[i]).length
+        const stored = this.tracker ? face(this.tracker.view.state,slot) : face(this.observed,slot)
+        if ((!this.review.length || this.count<6) && (!relax || known[name]===slot)) {
+          const mismatches = canonical.filter((c,i)=>stored[i] && c!=='?' && c!==stored[i]).length
           cost += mismatches*(this.live ? .35 : 1.3)
         }
         parts.push({...view,slot,inverse,canonical,ordered:reindex(view.samples,inverse)})
@@ -202,7 +303,7 @@ export class Session {
       if (!this.count && !this.following) cost += 10*distance(matrix,identity)
       else if (this.count && sensed.length===1 && main.side==='F') {
         const slot = parts[0].slot
-        if (this.review[0]===slot || this.ask===slot) cost += 8*distance(matrix,rotationMatrix(pose[slot]))
+        if ((this.count===6 && this.review[0]===slot) || this.ask===slot) cost += 8*distance(matrix,rotationMatrix(pose[slot]))
         else if (!known[main.name]) {
           // A direct jump between square-on faces has no shared edge.
           // Use the guided order only as a tiebreaker after center constraints.
@@ -230,9 +331,11 @@ export class Session {
   // A lone square has no shared edge to establish its roll or which way
   // the user turned the body. On a settled contradiction, try moving
   // those *whole* grids before asking for another reading. Never split
-  // a measured pair, change a color, or accept an impossible intermediate.
-  rearrange({views,basis}) {
+  // a measured pair or accept an impossible intermediate. A proposed
+  // color change has to pass the same two checks as a fixed face.
+  rearrange({views,basis},change) {
     const base = this.samples.slice()
+    if (change) base[change.index]=change.sample
     const loose = [...this.isolated].map(f=>{
       const samples = face(base,f)
       base.fill(null,offset(f),offset(f)+9)
@@ -241,7 +344,7 @@ export class Session {
         const grid = rotate(samples,i)
         turns.set(labels(grid).join('/'),grid)
       }
-      return {f,name:this.names[f],turns:[...turns.values()]}
+      return {f,name:label(samples[4]),turns:[...turns.values()]}
     })
     function place(samples,remaining,placed) {
       if (!remaining.length) return {samples,placed}
@@ -252,9 +355,9 @@ export class Session {
         const start = offset(slot)
         if (!same && samples[start+4]) continue
         for (const grid of turns) {
-          if (grid.some((c,i)=>samples[start+i] && label(samples[start+i])!==label(c))) continue
+          if (grid.some((c,i)=>c && samples[start+i] && label(samples[start+i])!==label(c))) continue
           const next = samples.slice()
-          next.splice(start,9,...grid)
+          grid.forEach((c,i)=>{ if (c) next[start+i]=c })
           if (!inferCube(labels(next),true)) continue
           const result = place(next,rest,[...placed,slot])
           if (result) return result
@@ -271,8 +374,8 @@ export class Session {
 
   // A rejected reading must not change the reference pose for the next
   // frame or teach the scanner a new relationship between centers.
-  follow({orientation,rotation,parts,conflict}) {
-    if (conflict) return
+  follow({orientation,rotation,parts,conflict,correction}) {
+    if (conflict || correction) return
     this.following = true
     this.orientation = orientation
     this.rotation = rotation
@@ -320,12 +423,41 @@ export class Session {
 
   scan(frame) {
     const before = this.count
+    const first = !this.hasScan
     const reviewing = this.review.length
-    const repair = frame.conflict && this.isolated.size && !this.review.length && this.rearrange(frame)
+    // Two independently settled readings must agree on both the sticker
+    // and its new color. A glimpse, an occlusion or a different correction
+    // cannot count as the second reading.
+    const previous = this.check
+    const change = frame.correction
+    this.check = null
+    if (change) {
+      const {index,color,slot} = change
+      // SteadyViews can withhold flickering cells after locate(). Check
+      // that the settled subset still supports the same correction.
+      const confirmed = frame.repair ? change : this.correction(frame,index%9===4 ? slot : null)
+      if (confirmed?.index!==index || confirmed.color!==color) return {uncertain:[]}
+      if (previous?.index!==index || previous.color!==color) {
+        this.check = change
+        return {checking:true}
+      }
+      frame = {...frame,correction:null}
+    }
+    const repair = frame.repair || (frame.conflict && this.isolated.size && !this.review.length && this.rearrange(frame))
     if (frame.conflict && !repair) return this.recheck(frame.parts)
     if (repair) frame = repair.frame
-    const {parts} = frame
-    const staged = repair ? repair.samples : this.stage(parts)
+    let {parts} = frame
+    let staged = repair ? repair.samples : this.stage(parts,this.samples,change?.index)
+    // A steady neighbor seen while the bad square was covered may now
+    // fit. Only reuse it after seeing that square change, with no further
+    // replacements and a fresh physical check of the combined readings.
+    if (!repair && this.deferred && change && this.deferred.indices.includes(change.index)) {
+      const combined = this.stage(this.deferred.parts,staged,change.index)
+      if (combined && inferCube(labels(combined),true)) {
+        staged = combined
+        parts = [...parts,...this.deferred.parts]
+      }
+    }
     const observed = staged && labels(staged)
     const proof = observed && inferCube(observed)
     if (!proof) return this.recheck(parts)
@@ -333,25 +465,32 @@ export class Session {
       this.scans = {}
       this.names = {}
       this.link = null
-      this.isolated = new Set(repair.placed)
+      this.isolated = new Set(repair.placed.filter(f=>!this.joined.has(f)))
     }
     this.follow(frame)
     this.current = parts[0].slot
     this.samples = staged
     this.observed = observed
     this.proof = proof
+    if (change) {
+      // Any queued suspects were alternatives for the old contradiction.
+      // Start from the new proof instead of asking for those faces too.
+      this.review = []
+      this.recheckNames = {}
+      if (change.index%9===4) this.link = null
+    }
     this.placements.clear()
     for (const part of parts) {
-      if (!before || parts.length>1) {
+      if (first || parts.length>1) {
         this.joined.add(part.slot)
         this.isolated.delete(part.slot)
-      }
+      } else if (!this.joined.has(part.slot) && observed[offset(part.slot)+4]) this.isolated.add(part.slot)
       if (readable(part)) this.review = this.review.filter(slot=>slot!==part.slot)
     }
+    if (repair || !this.review.length) this.deferred = null
     for (const f of faces) {
       const samples = face(staged,f)
       if (samples.some(s=>!s)) continue
-      if (before && !this.joined.has(f) && !this.scans[f] && parts[0].slot===f) this.isolated.add(f)
       this.scans[f] = samples
       this.names[f] = label(samples[4])
     }
@@ -360,6 +499,7 @@ export class Session {
       return this.validate()
     }
     const added = this.count-before
+    if (change) return {corrected:true,added}
     if (added) return {added}
     if (this.review.length<reviewing) return {rechecked:true}
     if (parts.some(p=>p.bad.length)) return {uncertain:parts[0].bad}
@@ -370,14 +510,37 @@ export class Session {
     if (!this.proof) return {conflict:true}
     // Nothing from the rejected view reaches the replica. A direct
     // disagreement requests a fresh, complete reading of the same face.
-    // With an unseen face, test which earlier face could explain the clash.
+    // With an unseen face, try withholding one previously measured
+    // sticker at a time. Include unfinished faces. Never count a guess
+    // as a measurement or erase a whole face to explain a single error.
     const changed = parts.filter(p=>p.name && this.scans[p.slot] &&
       p.canonical.some((c,i)=>c!=='?' && c!==this.observed[offset(p.slot)+i]))
     const queue = changed.map(p=>p.slot)
     const staged = this.stage(parts)
     if (!queue.length && staged) {
       const proposed = labels(staged)
-      for (const f of Object.keys(this.scans)) {
+      const measured = faces.filter(f=>this.observed[offset(f)+4])
+      const indices = []
+      for (const f of measured) {
+        const start = offset(f)
+        const overlap = parts.find(p=>p.slot===f)
+        for (let i=start;i<start+9;i++) {
+          if (i===start+4 || !this.observed[i]) continue
+          if (overlap && overlap.canonical[i-start]!=='?') continue
+          proposed[i] = null
+          const possible = inferCube(proposed,true)
+          proposed[i] = this.observed[i]
+          if (possible) {
+            queue.push(f)
+            if (!overlap) break
+            if (parts.length>1 && overlap.canonical.filter((c,j)=>c===this.observed[start+j]).length>=5)
+              indices.push(i)
+          }
+        }
+      }
+      if (indices.length) this.deferred = {parts,indices}
+      // Several wrong stickers may still require a full face re-read.
+      if (!queue.length) for (const f of measured) {
         const copy = proposed.slice()
         for (let i=0;i<9;i++) if (i!==4) copy[offset(f)+i] = null
         if (inferCube(copy,true)) queue.push(f)
@@ -458,23 +621,39 @@ export class SteadyViews {
     // Only remember multi-face observations that passed the motion check.
     if (live && frame.parts.length>1) this.joint = {orientation:frame.orientation,at:now}
     const stable = []
+    const change = frame.correction
+    const mode = live ? 'turn' : frame.conflict ? 'conflict' :
+      change ? change.index+':'+change.color : 'scan'
     for (const part of frame.parts) {
       const key = part.slot
-      const signature = part.canonical.join('/')
+      const cells = part.canonical
       const prior = this.pending.get(key)
-      const conflict = !!frame.conflict
-      if (!prior || now-prior.last>1000 || prior.signature!==signature || prior.live!==live ||
-          prior.conflict!==conflict) {
-        this.pending.set(key,{signature,live,conflict,since:now,last:now})
+      if (!prior || now-prior.last>1000 || prior.mode!==mode) {
+        this.pending.set(key,{mode,cells,since:cells.map(()=>now),last:now})
         continue
       }
+      const bad = []
+      const canonical = cells.map((color,i)=>{
+        if (color!==prior.cells[i]) prior.since[i]=now
+        if (now-prior.since[i]>=(live ? 145 : 270)) return color
+        bad.push(i)
+        return '?'
+      })
       prior.last = now
-      if (now-prior.since>=(live ? 145 : 270)) stable.push(part)
+      prior.cells = cells
+      if (!bad.length) stable.push(part)
+      // A flickering corner must not restart a steady edge's clock.
+      // Never combine different instants during a turn or use a subset
+      // of a rejected grid to override a saved face.
+      else if (!live && !frame.conflict && !frame.repair && canonical.filter(c=>c!=='?').length>=5) {
+        stable.push({...part,canonical,bad:[...new Set([...part.bad,...bad])]})
+      }
     }
     for (const [key,entry] of this.pending) {
       if (now-entry.last>220) this.pending.delete(key)
     }
-    if (!stable.length || (live && stable.length!==frame.parts.length)) return
+    if (!stable.length || ((live || frame.repair) && stable.length!==frame.parts.length)) return
+    if (change && !stable.some(p=>p.slot===change.slot && p.canonical[change.tile]===change.color)) return
     const key = stable.map(v=>v.slot+v.canonical.join('/')).sort().join('|')
     return {...frame,parts:stable,key:frame.rotation+':'+key}
   }

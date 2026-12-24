@@ -70,7 +70,7 @@ export class GuideFilter {
     this.lens = null
   }
 
-  update({parts,rotation},lens,now) {
+  update({parts,rotation,correction},lens,now) {
     const current = new Set(parts.map(v=>v.slot))
     const overlap = parts.some(v=>this.faces.has(v.slot))
     const next = {...lens,basis:multiply(lens.basis,rotationMatrix(rotation))}
@@ -98,17 +98,23 @@ export class GuideFilter {
       guide.at = now
       guide.visible ||= !overlap || now-guide.since>=65
       guide.bad = []
+      guide.checking = null
       canonical.forEach((cell,i)=>{
         let mark = guide.warnings.get(i)
-        if (cell==='?') {
+        const checking = slot===correction?.slot && i===correction.tile
+        if (cell==='?' || checking) {
           if (!mark) guide.warnings.set(i,mark={since:now})
           mark.last = now
+          mark.checking = checking
           mark.visible ||= now-mark.since>=95
         } else if (mark && now-mark.last>135) {
           guide.warnings.delete(i)
           return
         }
-        if (mark?.visible) guide.bad.push(i)
+        if (mark?.visible) {
+          if (mark.checking) guide.checking = i
+          else guide.bad.push(i)
+        }
       })
     }
     const [x,y,z] = this.lens.origin
@@ -121,7 +127,7 @@ export class GuideFilter {
       if (!guide.visible || dot(apply(this.lens.basis,frames[slot][0]),[-x,-y,z])<=.5) continue
       const vertices = Array.from({length:16},(_,i)=>
         cameraPoint(this.lens,facePoint(slot,i%4/3-.5,Math.floor(i/4)/3-.5)))
-      visible.push({vertices,bad:guide.bad})
+      visible.push({vertices,bad:guide.bad,checking:guide.checking})
     }
     return visible
   }

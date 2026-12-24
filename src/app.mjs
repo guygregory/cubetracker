@@ -7,19 +7,22 @@ import { distance } from './geometry.mjs'
 const $ = id => document.getElementById(id)
 const video = document.querySelector('video')
 const preview = $('preview')
-const canvas = document.querySelector('canvas')
+const feed = $('feed')
+const camera = feed.getContext('2d',{alpha:false})
+const canvas = $('replica')
 const replica = new Replica(canvas)
 const sample = document.createElement('canvas')
 sample.height = 360
 const ctx = sample.getContext('2d',{willReadFrequently:true})
 const demo = ['white','red','blue','yellow','orange','green'].flatMap(c => Array(9).fill(c))
 const initial = $('instruction').textContent
+const checkingHint = 'Hold still to check the dashed square'
 const mobile = matchMedia('(max-width: 740px)')
 const intro = document.querySelector('.intro')
 const panels = document.querySelector('.panels')
 let session = new Session()
 let rear = false
-let stream, worker, lastDevice, fallback, timer
+let stream, worker, lastDevice, fallback, nextFrame, ready = false
 let busy = false
 const steady = new SteadyViews()
 const motion = new MotionFilter()
@@ -27,7 +30,7 @@ const guides = new GuideFilter()
 const feedback = new StableText()
 const faceCaption = new StableText()
 let settledHint = ''
-let lastSeen = 0, nextCapture = 0, accepted = '', rejected = ''
+let lastSeen = 0, nextCapture = 0, correctedUntil = 0, accepted = '', rejected = ''
 let cameraPose = null
 
 function positionInstructions() {
@@ -99,20 +102,23 @@ function mark(views) {
   while (marks.childElementCount>9*views.length) marks.lastChild.remove()
   while (marks.childElementCount<9*views.length)
     marks.append(document.createElementNS('http://www.w3.org/2000/svg','polygon'))
-  for (const [j,{vertices,bad}] of views.entries()) {
+  for (const [j,{vertices,bad,checking}] of views.entries()) {
     for (let i=0;i<9;i++) {
       const el = marks.children[9*j+i]
       const p = i+Math.floor(i/3)
       const points = [p,p+1,p+5,p+4].map(k=>vertices[k].map(Math.round).join(',')).join(' ')
       if (el.getAttribute('points')!==points) el.setAttribute('points',points)
       el.classList.toggle('bad',bad.includes(i))
+      el.classList.toggle('checking',checking===i)
     }
   }
 }
 
 function resetReadings() {
   accepted = rejected = settledHint = ''
+  session.check = null
   lastSeen = 0
+  correctedUntil = 0
   steady.clear()
   motion.clear()
   guides.clear()
@@ -123,9 +129,14 @@ function resetReadings() {
 
 function receive({views,orientation,size,focal,center,lens,missing}) {
   const now = performance.now()
-  const suggest = (text,delay=260) => hint(feedback.update(text,now,delay))
+  const suggest = (text,delay=260) => {
+    const message = feedback.update(text,now,delay)
+    if (now>=correctedUntil) hint(message)
+  }
   const input = !missing && views.map(v=>({...v,samples:v.samples.map(hsv)}))
   const frame = input && session.locate(input,orientation)
+  if (session.check && (frame?.correction?.index!==session.check.index ||
+      frame.correction.color!==session.check.color)) session.check = null
   if (!frame) {
     if (lastSeen && now-lastSeen<310) return
     rejected = ''
@@ -184,13 +195,14 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
   const jump = session.live && cameraPose && distance(cameraPose.orientation,pose.orientation)>.65
   if (!jump || settled) cameraPose = pose
   // Holding the very same isolated view is not a fresh recheck.
-  if (settled && settled.parts.length===1 && rejected===settled.key) {
+  if (settled && !frame.correction && settled.parts.length===1 && rejected===settled.key) {
     suggest('Tilt to include a neighboring face')
     return
   }
   if (!settled || accepted===settled.key) {
     if (!jump || settled) showCube()
-    if (blocked) suggest(warning)
+    if (frame.correction) suggest(checkingHint,130)
+    else if (blocked) suggest(warning)
     else if (settled) suggest(settledHint)
     else suggest('Hold steady…',520)
     return
@@ -198,6 +210,14 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
 
   const result = session.accept(settled)
   rejected = ''
+  if (result.checking) {
+    // The next reading must pass its own stability interval, even if
+    // the user holds exactly the same view throughout the check.
+    accepted = ''
+    steady.clear()
+    suggest(checkingHint,130)
+    return
+  }
   if (result.started && session.orientation!==settled.orientation) {
     // Validation uniquely resolved the roll of a previously isolated face.
     cameraPose = {...cameraPose,orientation:session.orientation}
@@ -212,6 +232,11 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
     settledHint = 'Check the requested center color'
   } else if (result.ask) {
     settledHint = `Show the ${session.names[result.ask]} center`
+  } else if (result.corrected) {
+    // Give the correction a moment on screen even when another tile
+    // is still covered and will need its own prompt.
+    hint('Sticker corrected to '+settled.correction.color)
+    correctedUntil = now+1550
   } else if (result.rechecked) {
     settledHint = 'Face confirmed'
   } else if (result.wrongFace || result.duplicate) {
@@ -220,8 +245,8 @@ function receive({views,orientation,size,focal,center,lens,missing}) {
   suggest(blocked || result.uncertain ? warning : settledHint)
 }
 
-// Size the displayed video and the sampled crop from the very same
-// rectangle, even when a portrait camera feeds a landscape preview.
+// Mobile browsers can letterbox the native video layer independently
+// of videoWidth/videoHeight. Display the same pixels we give to vision.
 let crop
 function videoCrop() {
   const w = video.videoWidth, h = video.videoHeight
@@ -231,33 +256,44 @@ function videoCrop() {
   const vw = width/scale, vh = height/scale
   video.style.width = w*scale+'px'
   video.style.height = h*scale+'px'
+  feed.height = Math.min(960,Math.ceil(vh),Math.max(sample.height,Math.round(height*devicePixelRatio)))
+  feed.width = Math.round(feed.height*vw/vh)
   crop = {w,h,width,height,rect:[(w-vw)/2,(h-vh)/2,vw,vh]}
   return crop.rect
 }
 
-function capture() {
+function capture(now) {
   if (!stream) return
-  if (video.readyState < 2) {
-    timer = setTimeout(capture,100)
-    return
-  }
-  // Keep a single frame in flight. Count processing time toward the
-  // frame interval so slow devices always resume with the newest image.
-  nextCapture = performance.now()+1000/30
+  nextFrame = video.requestVideoFrameCallback ?
+    video.requestVideoFrameCallback(capture) : requestAnimationFrame(capture)
+  if (video.readyState<2 || !video.videoWidth || !video.videoHeight) return
   const rect = videoCrop()
+  camera.drawImage(video,...rect,0,0,feed.width,feed.height)
+  // Keep the preview moving independently of a slower vision worker.
+  // Sample only the newest frame when the previous one is finished.
+  if (!ready || now+3<nextCapture) return
+  ready = false
+  nextCapture = Math.max(now,nextCapture)+1000/30
   const [,,vw,vh] = rect
   const width = Math.round(sample.height*vw/vh)
   if (sample.width!==width) {
     sample.width = width
     $('marks').setAttribute('viewBox',`0 0 ${width} ${sample.height}`)
   }
-  ctx.drawImage(video,...rect,0,0,width,sample.height)
+  ctx.drawImage(feed,0,0,width,sample.height)
   const frame = ctx.getImageData(0,0,width,sample.height)
   worker.postMessage(frame,[frame.data.buffer])
 }
 
 function stop() {
-  clearTimeout(timer)
+  if (nextFrame!=null) {
+    if (video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(nextFrame)
+    else cancelAnimationFrame(nextFrame)
+    nextFrame = null
+  }
+  ready = false
+  nextCapture = 0
+  camera.clearRect(0,0,feed.width,feed.height)
   if (worker) {
     worker.onmessage = worker.onerror = null
     worker.terminate()
@@ -323,7 +359,7 @@ async function start(device) {
       video.srcObject = stream
     })
     await video.play()
-    videoCrop()
+    capture(performance.now())
     const track = stream.getVideoTracks()[0]
     const active = track.getSettings().deviceId || device
     await cameras(active).catch(() => {})
@@ -350,7 +386,7 @@ async function start(device) {
       }
       if (data.ready) hint()
       else receive(data)
-      timer = setTimeout(capture,Math.max(0,nextCapture-performance.now()))
+      ready = true
     }
   } catch (err) {
     failure(err.name === 'NotAllowedError' ?

@@ -1,5 +1,5 @@
 import {adjoining,fitPose} from './pose.mjs'
-import {hsv,white} from './colors.mjs'
+import {hsv,white,yellowLimit} from './colors.mjs'
 
 // Work in camera pixels until a set of neighboring planes has been matched.
 // Every quad winds clockwise in the image. Start at the most upright corner.
@@ -32,10 +32,10 @@ function contours(cv,mask,lo,hi,solid=false,outlines) {
         if (outlines && a>lo*5) {
           for (const tolerance of [.006,.008,.011,.016,.026]) {
             cv.approxPolyDP(hull,polygon,tolerance*perimeter,true)
-            if (polygon.rows<6) break
-            if (polygon.rows===6) {
+            if (polygon.rows<5) break
+            if (polygon.rows<=6) {
               const pts = polygon.data32S
-              outlines.push(Array.from({length:6},(_,j)=>[pts[2*j],pts[2*j+1]]))
+              outlines.push(Array.from({length:polygon.rows},(_,j)=>[pts[2*j],pts[2*j+1]]))
               break
             }
           }
@@ -257,21 +257,40 @@ function divided({width,height,data},q) {
 // is an output of the 3D fit and never an assumed center of the outline.
 function outlinePlanes(cv,image,outline) {
   let best = [], quality = 0
-  for (let i=0;i<3;i++) {
-    const [a,b,c,d,e,f] = outline.map((_,j)=>outline[(i+j)%6])
-    const groups = [[{side:'F',quad:[a,b,e,f]},{side:'R',quad:[b,c,d,e]}]]
-    if (i<2) groups.push([{side:'F',quad:[a,null,e,f]},
-      {side:'U',quad:[b,c,null,a]},{side:'R',quad:[null,c,d,e]}])
-    for (const group of groups) {
-      if (group.length<=quality) continue
-      const pose = fitPose(cv,group,image.width,image.height)
-      if (!pose || pose.residual>.055) continue
-      const score = group.length-pose.residual*8
-      if (score<=quality || !pose.projected.every(v=>supportedView(image,v))) continue
-      quality = score
-      best = pose.projected.map(v=>({quad:upright(v.quad),score:8}))
-    }
+  function consider(group) {
+    if (group.length<=quality) return
+    const pose = fitPose(cv,group,image.width,image.height)
+    if (!pose || pose.residual>.055) return
+    const score = group.length-pose.residual*8
+    if (score<=quality || !pose.projected.every(v=>supportedView(image,v))) return
+    quality = score
+    best = pose.projected.map(v=>({quad:upright(v.quad),score:8}))
   }
+  for (let i=0;outline.length===6 && i<3;i++) {
+    const [a,b,c,d,e,f] = outline.map((_,j)=>outline[(i+j)%6])
+    consider([{side:'F',quad:[a,b,e,f]},{side:'R',quad:[b,c,d,e]}])
+    if (i<2) consider([{side:'F',quad:[a,null,e,f]},
+      {side:'U',quad:[b,c,null,a]},{side:'R',quad:[null,c,d,e]}])
+  }
+  if (best.length) return best
+
+  // At a shallow tilt one end of a shared edge can lie almost on a
+  // straight silhouette. Discard an unreliable kink and fit the two
+  // faces from five measured corners. Both grids still need dividers,
+  // recessed intersections and readable stickers in the image.
+  if (outline.length===6) {
+    const bends = outline.map((v,i)=>{
+      const a=outline[(i+5)%6], b=outline[(i+1)%6]
+      return (dist(a,v)+dist(v,b))/dist(a,b)
+    })
+    const skip = bends.indexOf(Math.min(...bends))
+    if (bends[skip]>1.02) return []
+    outline = outline.filter((_,i)=>i!==skip)
+  }
+  const lengths = outline.map((p,i)=>dist(p,outline[(i+1)%5]))
+  const edge = lengths.indexOf(Math.max(...lengths))
+  const [f,a,b,c,d] = outline.map((_,i)=>outline[(edge+1+i)%5])
+  consider([{side:'F',quad:[a,b,null,f]},{side:'R',quad:[b,c,d,null]}])
   return best
 }
 
@@ -290,11 +309,15 @@ function solidPlanes(cv,image,own,strips) {
     if (v<60) continue
     let group
     const hue = !d ? 0 : v===r ? (g-b)/d : v===g ? 2+(b-r)/d : 4+(r-g)/d
+    // A hand or dark wood can join the cube to its background in the
+    // silhouette mask. Require stronger saturation in dim reds and
+    // oranges here, without throwing away measured sticker values.
+    const mutedWarm = hue<.78 && d<v*(v<155 ? .81 : .68)
     if (v>=130 && white(hue*60,d/v,v)) group=1
-    else if (d>v*.42 && !(hue<.78 && d<v*.68)) {
+    else if (d>v*.42 && !mutedWarm) {
       // Red and orange are opposite on a standard cube, so a solved pair
       // can share a search mask. The actual samples retain the original hue.
-      group = hue<.65 || hue>5.25 ? 2 : hue<1.34 ? 3 : hue<2.94 ? 4 : 5
+      group = hue<.65 || hue>5.25 ? 2 : hue<yellowLimit/60 ? 3 : hue<2.94 ? 4 : 5
     } else continue
     regions[i]=group
     counts[group]++

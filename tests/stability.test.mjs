@@ -129,6 +129,20 @@ test('short losses, spurious faces and warnings do not flicker the overlays',()=
   assert.equal(update([r],680).length,1)
 })
 
+test('the disputed sticker has a separate outline while a corner remains covered',()=>{
+  const guides = new GuideFilter()
+  const parts = [face('F',true)]
+  const disputed = {...frame(parts),correction:{slot:'F',tile:5}}
+  const [first] = guides.update(disputed,lens(),0)
+  assert.equal(first.checking,null)
+  const [steady] = guides.update(disputed,lens(),130)
+  assert.equal(steady.checking,5)
+  assert.deepEqual(steady.bad,[0])
+  const [corrected] = guides.update(frame(parts),lens(),320)
+  assert.equal(corrected.checking,null)
+  assert.deepEqual(corrected.bad,[0])
+})
+
 test('guidance changes only for sustained conditions and clears on reset',()=>{
   const status = new StableText()
   for (let i=0;i<12;i++) assert.equal(status.update(i%2?'hold':'covered',i*75,250),'')
